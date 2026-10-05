@@ -62,6 +62,10 @@ static void MX_TIM2_Init(void);
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
 
+void DmaXferCompleteCallback(DMA_HandleTypeDef *hdma);
+static uint32_t Source[]={7, 6, 5, 4, 3, 2, 1, 0};
+static uint32_t Dest[20];
+
 /* USER CODE END 0 */
 
 /**
@@ -96,6 +100,7 @@ int main(void)
   MX_DMA_Init();
   MX_TIM2_Init();
   /* USER CODE BEGIN 2 */
+//  HAL_TIM_PWM_Start(&htim2, 3); // Timer channel #3 maps to DMA channel #1
 
   /* USER CODE END 2 */
 
@@ -106,6 +111,9 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+
+	HAL_TIM_PWM_Start_DMA(&htim2, TIM_CHANNEL_1, Source, 4);
+
   }
   /* USER CODE END 3 */
 }
@@ -266,6 +274,12 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+
+void DmaXferCompleteCallback(DMA_HandleTypeDef *hdma)
+{
+  //Code will reach here if the Transfer completes
+  __NOP();
+}
 
 /* USER CODE END 4 */
 
