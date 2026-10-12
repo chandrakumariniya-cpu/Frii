@@ -58,7 +58,7 @@ static void MX_TIM2_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-uint8_t RX_Buffer[8];
+uint8_t RX_Buffer[8] = {TIM2_CH1};
 uint8_t TX_Buffer[16];
 
 uint8_t Joybus0[4] = {0,0,0,1};
@@ -108,7 +108,9 @@ int main(void)
   while (1) // for test w command 0x00, controller should send 0x0900 (gamecube controller identifier)
   {
     /* USER CODE END WHILE */
-	 if()
+	  if (RX_Buffer == {Joybus0, Joybus0}){
+		  TX_Buffer == 0x0900;
+	  }
     /* USER CODE BEGIN 3 */
   }
   /* USER CODE END 3 */
@@ -208,7 +210,7 @@ static void MX_TIM2_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN TIM2_Init 2 */
-
+RX_Buffer = htim2;
   /* USER CODE END TIM2_Init 2 */
   HAL_TIM_MspPostInit(&htim2);
 
