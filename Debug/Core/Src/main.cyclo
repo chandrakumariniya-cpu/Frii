@@ -1,7 +1,8 @@
-../Core/Src/main.c:75:5:main	1
-../Core/Src/main.c:125:6:SystemClock_Config	3
-../Core/Src/main.c:169:13:MX_TIM2_Init	9
-../Core/Src/main.c:238:13:MX_DMA_Init	1
-../Core/Src/main.c:262:13:MX_GPIO_Init	1
-../Core/Src/main.c:278:6:DmaXferCompleteCallback	1
-../Core/Src/main.c:290:6:Error_Handler	1
+../Core/Src/main.c:81:13:BuildPwmBuffer	2
+../Core/Src/main.c:96:5:main	4
+../Core/Src/main.c:165:6:SystemClock_Config	3
+../Core/Src/main.c:209:13:MX_TIM2_Init	6
+../Core/Src/main.c:266:13:MX_DMA_Init	1
+../Core/Src/main.c:284:13:MX_GPIO_Init	1
+../Core/Src/main.c:312:6:DmaXferCompleteCallback	1
+../Core/Src/main.c:324:6:Error_Handler	1

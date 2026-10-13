@@ -41,9 +41,6 @@
 
 /* Private variables ---------------------------------------------------------*/
 TIM_HandleTypeDef htim2;
-DMA_HandleTypeDef hdma_tim2_ch2;
-DMA_HandleTypeDef hdma_tim2_ch3;
-DMA_HandleTypeDef hdma_tim2_ch4;
 DMA_HandleTypeDef hdma_tim2_ch1;
 
 /* USER CODE BEGIN PV */
@@ -63,8 +60,32 @@ static void MX_TIM2_Init(void);
 /* USER CODE BEGIN 0 */
 
 void DmaXferCompleteCallback(DMA_HandleTypeDef *hdma);
-static uint32_t Source[]={7, 6, 5, 4, 3, 2, 1, 0};
-static uint32_t Dest[20];
+//static uint32_t Source[]={4, 8, 16, 24};
+//static uint32_t Dest[20];
+
+#define PWM_PERIOD   64U                 /* ARR + 1 */
+#define SYMBOLS_PER_WORD 16U
+
+static const uint16_t duty_lut[4] = {
+    0,                  /* 00 -> 0%  */
+    PWM_PERIOD / 4,     /* 01 -> 25% */
+    PWM_PERIOD / 2,     /* 10 -> 50% */
+    PWM_PERIOD * 3 / 4  /* 11 -> 75% */
+};
+
+static uint32_t Source[] = { 0xE4E4E4E4, 0x1B1B1B1B };   /* your bit pattern */
+#define NUM_WORDS   (sizeof(Source) / sizeof(Source[0]))
+#define NUM_SYMBOLS (NUM_WORDS * SYMBOLS_PER_WORD)
+static uint16_t pwm_buf[NUM_SYMBOLS];
+
+static void BuildPwmBuffer(void)
+{
+  for (uint32_t k = 0; k < NUM_SYMBOLS; k++)
+  {
+    uint32_t sym = (Source[k / SYMBOLS_PER_WORD] >> (2U * (k % SYMBOLS_PER_WORD))) & 0x3U;
+    pwm_buf[k] = duty_lut[sym];
+  }
+}
 
 /* USER CODE END 0 */
 
@@ -100,7 +121,18 @@ int main(void)
   MX_DMA_Init();
   MX_TIM2_Init();
   /* USER CODE BEGIN 2 */
-//  HAL_TIM_PWM_Start(&htim2, 3); // Timer channel #3 maps to DMA channel #1
+  int i = 0;
+//  if (HAL_TIM_PWM_Start_DMA(&htim2, TIM_CHANNEL_1, Source, 4) != HAL_OK) {
+//	  Error_Handler();
+//  }
+//  __HAL_DMA_DISABLE_IT(&hdma_tim2_ch1, DMA_IT_TC | DMA_IT_HT | DMA_IT_TE);
+
+  BuildPwmBuffer();
+  if (HAL_TIM_PWM_Start_DMA(&htim2, TIM_CHANNEL_1, (uint32_t *)pwm_buf, NUM_SYMBOLS) != HAL_OK)
+    Error_Handler();
+  __HAL_DMA_DISABLE_IT(&hdma_tim2_ch1, DMA_IT_TC | DMA_IT_HT | DMA_IT_TE);
+
+//  __HAL_TIM_ENABLE_OCxPRELOAD(&htim2, TIM_CHANNEL_1);
 
   /* USER CODE END 2 */
 
@@ -112,7 +144,15 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
 
-	HAL_TIM_PWM_Start_DMA(&htim2, TIM_CHANNEL_1, Source, 4);
+
+	HAL_GPIO_TogglePin (GPIOB, GPIO_PIN_0);
+	HAL_Delay(200);
+	i = (i + 1) % 4;
+	if (i == 0) {
+		Source[0] = 32;
+	} else {
+		Source[0] = 0;
+	}
 
   }
   /* USER CODE END 3 */
@@ -199,29 +239,17 @@ static void MX_TIM2_Init(void)
   {
     Error_Handler();
   }
-  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_UPDATE;
   sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
   if (HAL_TIMEx_MasterConfigSynchronization(&htim2, &sMasterConfig) != HAL_OK)
   {
     Error_Handler();
   }
-  sConfigOC.OCMode = TIM_OCMODE_PWM2;
-  sConfigOC.Pulse = 4;
+  sConfigOC.OCMode = TIM_OCMODE_PWM1;
+  sConfigOC.Pulse = 16;
   sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
   sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
   if (HAL_TIM_PWM_ConfigChannel(&htim2, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  if (HAL_TIM_PWM_ConfigChannel(&htim2, &sConfigOC, TIM_CHANNEL_2) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  if (HAL_TIM_PWM_ConfigChannel(&htim2, &sConfigOC, TIM_CHANNEL_3) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  if (HAL_TIM_PWM_ConfigChannel(&htim2, &sConfigOC, TIM_CHANNEL_4) != HAL_OK)
   {
     Error_Handler();
   }
@@ -242,14 +270,8 @@ static void MX_DMA_Init(void)
   __HAL_RCC_DMA1_CLK_ENABLE();
 
   /* DMA interrupt init */
-  /* DMA1_Channel1_IRQn interrupt configuration */
-  HAL_NVIC_SetPriority(DMA1_Channel1_IRQn, 0, 0);
-  HAL_NVIC_EnableIRQ(DMA1_Channel1_IRQn);
-  /* DMA1_Channel2_3_IRQn interrupt configuration */
-  HAL_NVIC_SetPriority(DMA1_Channel2_3_IRQn, 0, 0);
-  HAL_NVIC_EnableIRQ(DMA1_Channel2_3_IRQn);
   /* DMA1_Channel4_5_6_7_IRQn interrupt configuration */
-  HAL_NVIC_SetPriority(DMA1_Channel4_5_6_7_IRQn, 0, 0);
+  HAL_NVIC_SetPriority(DMA1_Channel4_5_6_7_IRQn, 3, 0);
   HAL_NVIC_EnableIRQ(DMA1_Channel4_5_6_7_IRQn);
 
 }
@@ -261,12 +283,24 @@ static void MX_DMA_Init(void)
   */
 static void MX_GPIO_Init(void)
 {
+  GPIO_InitTypeDef GPIO_InitStruct = {0};
   /* USER CODE BEGIN MX_GPIO_Init_1 */
 
   /* USER CODE END MX_GPIO_Init_1 */
 
   /* GPIO Ports Clock Enable */
   __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin : PB0 */
+  GPIO_InitStruct.Pin = GPIO_PIN_0;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 
