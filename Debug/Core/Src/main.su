@@ -1,8 +1,8 @@
-../Core/Src/main.c:81:13:BuildPwmBuffer	16	static
-../Core/Src/main.c:96:5:main	16	static
-../Core/Src/main.c:165:6:SystemClock_Config	88	static
-../Core/Src/main.c:209:13:MX_TIM2_Init	48	static
-../Core/Src/main.c:266:13:MX_DMA_Init	16	static
-../Core/Src/main.c:284:13:MX_GPIO_Init	48	static
-../Core/Src/main.c:312:6:DmaXferCompleteCallback	16	static,ignoring_inline_asm
-../Core/Src/main.c:324:6:Error_Handler	8	static,ignoring_inline_asm
+../Core/Src/main.c:89:13:BuildPwmBuffer	40	static
+../Core/Src/main.c:125:5:main	16	static
+../Core/Src/main.c:194:6:SystemClock_Config	88	static
+../Core/Src/main.c:238:13:MX_TIM2_Init	48	static
+../Core/Src/main.c:295:13:MX_DMA_Init	16	static
+../Core/Src/main.c:313:13:MX_GPIO_Init	48	static
+../Core/Src/main.c:341:6:DmaXferCompleteCallback	16	static,ignoring_inline_asm
+../Core/Src/main.c:353:6:Error_Handler	8	static,ignoring_inline_asm

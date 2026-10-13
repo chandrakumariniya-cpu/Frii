@@ -66,25 +66,54 @@ void DmaXferCompleteCallback(DMA_HandleTypeDef *hdma);
 #define PWM_PERIOD   64U                 /* ARR + 1 */
 #define SYMBOLS_PER_WORD 16U
 
-static const uint16_t duty_lut[4] = {
-    0,                  /* 00 -> 0%  */
-    PWM_PERIOD / 4,     /* 01 -> 25% */
-    PWM_PERIOD / 2,     /* 10 -> 50% */
-    PWM_PERIOD * 3 / 4  /* 11 -> 75% */
+//static const uint16_t duty_lut[4] = {
+//    0,                  /* 00 -> 0%  */
+//    PWM_PERIOD / 4,     /* 01 -> 25% */
+//    PWM_PERIOD / 2,     /* 10 -> 50% */
+//    PWM_PERIOD * 3 / 4  /* 11 -> 75% */
+//};
+
+static const uint16_t duty_lut[5] = {
+		PWM_PERIOD / 4,		// 25% duty cycle, 0 bit
+		PWM_PERIOD * 3 / 4,	// 75% duty cycle, 1 bit
+		PWM_PERIOD / 2,		// 50% duty cycle, Controller stop bit
+		PWM_PERIOD * 3 / 4, // 75% duty cycle, First Console stop bit
+		0					// 0%  duty cycle, Second Console stop bit
 };
 
-static uint32_t Source[] = { 0xE4E4E4E4, 0x1B1B1B1B };   /* your bit pattern */
+static uint8_t Source[] = { 0x01, 0x0F };   /* your bit pattern */
 #define NUM_WORDS   (sizeof(Source) / sizeof(Source[0]))
 #define NUM_SYMBOLS (NUM_WORDS * SYMBOLS_PER_WORD)
-static uint16_t pwm_buf[NUM_SYMBOLS];
+static uint16_t pwm_buf[256*8];
 
-static void BuildPwmBuffer(void)
-{
-  for (uint32_t k = 0; k < NUM_SYMBOLS; k++)
-  {
-    uint32_t sym = (Source[k / SYMBOLS_PER_WORD] >> (2U * (k % SYMBOLS_PER_WORD))) & 0x3U;
-    pwm_buf[k] = duty_lut[sym];
-  }
+static void BuildPwmBuffer(uint8_t* src, uint8_t src_len) {
+	// Truncate src_len so we can include the stop bits
+	src_len = (src_len > 255) ? 255 : src_len;
+	uint16_t num_symbols = src_len * SYMBOLS_PER_WORD;
+
+	// Fill DMA buffer with source
+	for (uint32_t k = 0; k < src_len; k++) {
+		uint8_t sym = src[k];//(src[k / SYMBOLS_PER_WORD] >> (2U * (k % SYMBOLS_PER_WORD))) & 0xFFU;
+		for (uint8_t bit = 0; bit < 8; bit++) {
+			pwm_buf[(8*k)+(7-bit)] = duty_lut[(sym >> bit) & 0x1];
+		}
+	}
+
+	// Include Console stop bit
+	pwm_buf[8*src_len] = duty_lut[3];
+
+
+	// Fill Rest of buffer with secondary stop bits (0% duty cycle)
+	for (uint8_t bit = 1; bit < 8; bit++) {
+		pwm_buf[8*src_len+bit] = duty_lut[4];
+	}
+	if (src_len < 255) {
+		for (uint32_t k = src_len + 1; k < 256; k++) {
+			for (uint8_t bit = 0; bit < 8; bit++) {
+				pwm_buf[8*k+bit] = duty_lut[4];
+			}
+		}
+	}
 }
 
 /* USER CODE END 0 */
@@ -127,7 +156,7 @@ int main(void)
 //  }
 //  __HAL_DMA_DISABLE_IT(&hdma_tim2_ch1, DMA_IT_TC | DMA_IT_HT | DMA_IT_TE);
 
-  BuildPwmBuffer();
+  BuildPwmBuffer(Source, 2);
   if (HAL_TIM_PWM_Start_DMA(&htim2, TIM_CHANNEL_1, (uint32_t *)pwm_buf, NUM_SYMBOLS) != HAL_OK)
     Error_Handler();
   __HAL_DMA_DISABLE_IT(&hdma_tim2_ch1, DMA_IT_TC | DMA_IT_HT | DMA_IT_TE);
@@ -223,8 +252,8 @@ static void MX_TIM2_Init(void)
   htim2.Instance = TIM2;
   htim2.Init.Prescaler = 0;
   htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim2.Init.Period = 32;
-  htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV2;
+  htim2.Init.Period = 63;
+  htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
   if (HAL_TIM_Base_Init(&htim2) != HAL_OK)
   {
