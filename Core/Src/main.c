@@ -73,12 +73,13 @@ void DmaXferCompleteCallback(DMA_HandleTypeDef *hdma);
 //    PWM_PERIOD * 3 / 4  /* 11 -> 75% */
 //};
 
+// Note: This uses PWM mode 2 w/ inverted duty cycles
 static const uint16_t duty_lut[5] = {
-		PWM_PERIOD / 4,		// 25% duty cycle, 0 bit
-		PWM_PERIOD * 3 / 4,	// 75% duty cycle, 1 bit
-		PWM_PERIOD / 2,		// 50% duty cycle, Controller stop bit
-		PWM_PERIOD * 3 / 4, // 75% duty cycle, First Console stop bit
-		0					// 0%  duty cycle, Second Console stop bit
+		PWM_PERIOD * 3 / 4,	// 25% duty cycle, 0 bit
+		PWM_PERIOD / 4,	    // 75% duty cycle, 1 bit
+		PWM_PERIOD / 2,		  // 50% duty cycle, Controller stop bit
+		PWM_PERIOD / 4,     // 75% duty cycle, First Console stop bit
+		PWM_PERIOD					// 0%  duty cycle, Second Console stop bit
 };
 
 static uint8_t Source[] = { 0x01, 0x0F };   /* your bit pattern */
@@ -89,7 +90,7 @@ static uint16_t pwm_buf[256*8];
 static void BuildPwmBuffer(uint8_t* src, uint8_t src_len) {
 	// Truncate src_len so we can include the stop bits
 	src_len = (src_len > 255) ? 255 : src_len;
-	uint16_t num_symbols = src_len * SYMBOLS_PER_WORD;
+	// uint16_t num_symbols = src_len * SYMBOLS_PER_WORD;
 
 	// Fill DMA buffer with source
 	for (uint32_t k = 0; k < src_len; k++) {
@@ -274,7 +275,7 @@ static void MX_TIM2_Init(void)
   {
     Error_Handler();
   }
-  sConfigOC.OCMode = TIM_OCMODE_PWM1;
+  sConfigOC.OCMode = TIM_OCMODE_PWM2;
   sConfigOC.Pulse = 16;
   sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
   sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
