@@ -45,6 +45,8 @@ DMA_HandleTypeDef hdma_tim2_ch1;
 
 /* USER CODE BEGIN PV */
 
+volatile uint8_t tx_busy = 0;
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -123,7 +125,7 @@ static void BuildPwmBuffer(uint8_t* src, uint8_t src_len) {
 */
 void HAL_TIM_PWM_PulseFinishedCallback(TIM_HandleTypeDef *htim) {
   if (htim->Instance == TIM2) {
-    HAL_TIM_PWM_Stop_DMA(htim, TIM_CHANNEL_1);
+    HAL_TIM_PWM_Stop_DMA(&htim2, TIM_CHANNEL_1);
     tx_busy = 0;
   }
 }
@@ -131,12 +133,16 @@ void HAL_TIM_PWM_PulseFinishedCallback(TIM_HandleTypeDef *htim) {
 /*
   This function is called to send a new string of PWM data once
 */
-void TransmitPWM(uint8_t* src, uint8_t src_len) {
-  BuildPwmBuffer(src, src_len);
-  if (HAL_TIM_PWM_Start_DMA(&htim2, TIM_CHANNEL_1, (uint32_t *)pwm_buf, NUM_SYMBOLS) != HAL_OK)
-    Error_Handler();
-  __HAL_DMA_DISABLE_IT(&hdma_tim2_ch1, DMA_IT_TC | DMA_IT_HT | DMA_IT_TE);
+HAL_StatusTypeDef TransmitPWM(uint8_t* src, uint8_t src_len) {
+  if (tx_busy) return HAL_BUSY;
 
+  BuildPwmBuffer(src, src_len);
+  tx_busy = 1;
+  HAL_StatusTypeDef ret = HAL_TIM_PWM_Start_DMA(&htim2, TIM_CHANNEL_1, (uint32_t *)pwm_buf, NUM_SYMBOLS);
+  if (ret != HAL_OK)
+    Error_Handler();
+  // __HAL_DMA_DISABLE_IT(&hdma_tim2_ch1, DMA_IT_TC | DMA_IT_HT | DMA_IT_TE);
+  return ret;
 }
 
 
@@ -175,16 +181,16 @@ int main(void)
   MX_DMA_Init();
   MX_TIM2_Init();
   /* USER CODE BEGIN 2 */
-  int i = 0;
+  // int i = 0;
 //  if (HAL_TIM_PWM_Start_DMA(&htim2, TIM_CHANNEL_1, Source, 4) != HAL_OK) {
 //	  Error_Handler();
 //  }
 //  __HAL_DMA_DISABLE_IT(&hdma_tim2_ch1, DMA_IT_TC | DMA_IT_HT | DMA_IT_TE);
 
-  BuildPwmBuffer(Source, 2);
-  if (HAL_TIM_PWM_Start_DMA(&htim2, TIM_CHANNEL_1, (uint32_t *)pwm_buf, NUM_SYMBOLS) != HAL_OK)
-    Error_Handler();
-  __HAL_DMA_DISABLE_IT(&hdma_tim2_ch1, DMA_IT_TC | DMA_IT_HT | DMA_IT_TE);
+  // BuildPwmBuffer(Source, 2);
+  // if (HAL_TIM_PWM_Start_DMA(&htim2, TIM_CHANNEL_1, (uint32_t *)pwm_buf, NUM_SYMBOLS) != HAL_OK)
+  //   Error_Handler();
+  // __HAL_DMA_DISABLE_IT(&hdma_tim2_ch1, DMA_IT_TC | DMA_IT_HT | DMA_IT_TE);
 
 //  __HAL_TIM_ENABLE_OCxPRELOAD(&htim2, TIM_CHANNEL_1);
 
@@ -199,14 +205,16 @@ int main(void)
     /* USER CODE BEGIN 3 */
 
 
-	HAL_GPIO_TogglePin (GPIOB, GPIO_PIN_0);
-	HAL_Delay(200);
-	i = (i + 1) % 4;
-	if (i == 0) {
-		Source[0] = 32;
-	} else {
-		Source[0] = 0;
-	}
+    HAL_GPIO_TogglePin (GPIOB, GPIO_PIN_0);
+    HAL_Delay(2000);
+    TransmitPWM(Source, 2);
+
+    // i = (i + 1) % 4;
+    // if (i == 0) {
+    //   Source[0] = 32;
+    // } else {
+    //   Source[0] = 0;
+    // }
 
   }
   /* USER CODE END 3 */
