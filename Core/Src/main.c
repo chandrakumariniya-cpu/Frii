@@ -75,11 +75,11 @@ void DmaXferCompleteCallback(DMA_HandleTypeDef *hdma);
 
 // Note: This uses PWM mode 2 w/ inverted duty cycles
 static const uint16_t duty_lut[5] = {
-		PWM_PERIOD * 3 / 4,	// 25% duty cycle, 0 bit
-		PWM_PERIOD / 4,	    // 75% duty cycle, 1 bit
-		PWM_PERIOD / 2,		  // 50% duty cycle, Controller stop bit
-		PWM_PERIOD / 4,     // 75% duty cycle, First Console stop bit
-		PWM_PERIOD					// 0%  duty cycle, Second Console stop bit
+		PWM_PERIOD * 3 / 4,	// 25%  duty cycle, 0 bit
+		PWM_PERIOD / 4,	    // 75%  duty cycle, 1 bit
+		PWM_PERIOD / 2,		  // 50%  duty cycle, Controller stop bit
+		PWM_PERIOD / 4,     // 75%  duty cycle, First Console stop bit
+		0         					// 100% duty cycle, Second Console stop bit, IDLE bit
 };
 
 static uint8_t Source[] = { 0x01, 0x0F };   /* your bit pattern */
@@ -116,6 +116,30 @@ static void BuildPwmBuffer(uint8_t* src, uint8_t src_len) {
 		}
 	}
 }
+
+
+/*
+  This function is called when the DMA transfer is completed
+*/
+void HAL_TIM_PWM_PulseFinishedCallback(TIM_HandleTypeDef *htim) {
+  if (htim->Instance == TIM2) {
+    HAL_TIM_PWM_Stop_DMA(htim, TIM_CHANNEL_1);
+    tx_busy = 0;
+  }
+}
+
+/*
+  This function is called to send a new string of PWM data once
+*/
+void TransmitPWM(uint8_t* src, uint8_t src_len) {
+  BuildPwmBuffer(src, src_len);
+  if (HAL_TIM_PWM_Start_DMA(&htim2, TIM_CHANNEL_1, (uint32_t *)pwm_buf, NUM_SYMBOLS) != HAL_OK)
+    Error_Handler();
+  __HAL_DMA_DISABLE_IT(&hdma_tim2_ch1, DMA_IT_TC | DMA_IT_HT | DMA_IT_TE);
+
+}
+
+
 
 /* USER CODE END 0 */
 
