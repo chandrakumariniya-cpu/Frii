@@ -38,7 +38,7 @@
 /* Private macro -------------------------------------------------------------*/
 /* USER CODE BEGIN PM */
 
-#define RX_SYMBOLS 1024
+// #define RX_SYMBOLS 1024
 
 /* USER CODE END PM */
 
@@ -51,9 +51,9 @@ DMA_HandleTypeDef hdma_tim2_ch2;
 /* USER CODE BEGIN PV */
 
 
-static uint16_t rx_widths[RX_SYMBOLS];
-static uint8_t  rx_buf[RX_SYMBOLS / 8];
-static uint32_t rx_len;
+// static uint16_t rx_widths[RX_SYMBOLS];
+// static uint8_t  rx_buf[RX_SYMBOLS / 8];
+// static uint32_t rx_len;
 volatile uint8_t rx_done;
 // static uint32_t rx_words[RX_SYMBOLS / 16];
 
@@ -73,47 +73,65 @@ static void MX_TIM2_Init(void);
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
 
+// static void DecodeWidths(void)
+// {
+//   uint8_t controller_stop = 0;
+//   uint8_t stop = 0;
+
+//   for (uint32_t j = 0; j < RX_SYMBOLS / 8; j++)
+//   {
+//     uint8_t val = 0;
+//     for (uint32_t k = 0; k < 8; k++) {
+//       uint16_t w = rx_widths[8 * j + k];
+
+      
+      
+//       if (w < 12 && controller_stop) // 100% (0% physical) duty cycle, ~0 ticks
+//       {
+//         stop = 1;
+//         break;  
+//       } 
+//       else if (w < 24) val = val | (1 << k);      // 75% (25% physical) duty cycle, ~16 ticks
+//       else if (w < 40) controller_stop = 1;       // 50% (50% physical) duty cycle, ~32 ticks
+//       else if (w < 56) val = val;                 // 25% (75% physical) duty cycle, ~48 ticks
+//       // else                                        // 0% (100% physical) duty cycle; check for stop
+//       // {
+//       //   stop = 1;      
+//       //   cnt--;
+//       //   break;
+//       // }                        
+
+      
+//     }
+
+//     if (stop != 0) break;
+//     rx_len = j;
+//     rx_buf[j] = val;
+//   }
+
+
+//   // Deassert rx_done
+//   rx_done = 0;
+// }
+
+#define RX_SYMBOLS 17
+static uint16_t rx_widths[RX_SYMBOLS];
+static uint8_t  rx_buf[2];
+static uint32_t rx_len;
+
 static void DecodeWidths(void)
 {
-  uint8_t controller_stop = 0;
-  uint8_t stop = 0;
-
-  for (uint32_t j = 0; j < RX_SYMBOLS / 8; j++)
+  rx_len = (RX_SYMBOLS - 1) / 8;            /* 2 bytes */
+  for (uint32_t j = 0; j < rx_len; j++)
   {
     uint8_t val = 0;
-    for (uint32_t k = 0; k < 8; k++) {
+    for (uint32_t k = 0; k < 8; k++)
+    {
       uint16_t w = rx_widths[8 * j + k];
-
-      
-      
-      if (w < 12 && controller_stop) // 100% (0% physical) duty cycle, ~0 ticks
-      {
-        stop = 1;
-        break;  
-      } 
-      else if (w < 24) val = val | (1 << k);      // 75% (25% physical) duty cycle, ~16 ticks
-      else if (w < 40) controller_stop = 1;       // 50% (50% physical) duty cycle, ~32 ticks
-      else if (w < 56) val = val;                 // 25% (75% physical) duty cycle, ~48 ticks
-      // else                                        // 0% (100% physical) duty cycle; check for stop
-      // {
-      //   stop = 1;      
-      //   cnt--;
-      //   break;
-      // }                        
-
-      
-
-
-      
+      val = (uint8_t)((val << 1) | (w < 32 ? 1U : 0U));   /* MSB first */
     }
-
-    if (stop != 0) break;
-    rx_len = j;
     rx_buf[j] = val;
   }
-
-
-  // Deassert rx_done
   rx_done = 0;
 }
 
@@ -123,6 +141,10 @@ void HAL_TIM_IC_CaptureCallback(TIM_HandleTypeDef *htim)
   rx_done = 1;
 }
 
+
+
+/* Writes the decimal representation of value into buf as a null-terminated
+ * string. buf must hold at least 6 bytes. Returns the number of digits. */
 uint8_t u16_to_dec(uint16_t value, uint8_t buf[6])
 {
     uint8_t tmp[5];
@@ -214,7 +236,7 @@ int main(void)
     // HAL_Delay (1000);
     // HAL_UART_Transmit(&hlpuart1, (uint8_t *)&message2, message2_len, 0xFFFF);
     
-    // uint8_t width_str[6];
+    uint8_t width_str[6];
     uint8_t hex_out[3];
 
     if (rx_done) 
@@ -222,18 +244,35 @@ int main(void)
       HAL_UART_Transmit(&hlpuart1, (uint8_t *)&message0, message0_len, 0xFFFF);
       DecodeWidths();
 
-      // for (uint32_t i = 0; i < RX_SYMBOLS; i++) {
+      for (uint32_t i = 0; i < RX_SYMBOLS; i++) {
 
-      //   HAL_UART_Transmit(&hlpuart1, (uint8_t *) &width_str, u16_to_dec(rx_buf[i], width_str), 0xFFFF);
-      //   HAL_UART_Transmit(&hlpuart1, (uint8_t *)&message1, message1_len, 0xFFFF);
-      // }
-      for (uint32_t i = 0; i < rx_len; i++) {
-        // uint8_t vals[] = {(rx_buf[i] >> 4) + 48, (rx_buf[i] % 16) + 48};
-        u8_to_hex(rx_buf[i], hex_out);
-        HAL_UART_Transmit(&hlpuart1, (uint8_t *) hex_out, 3, 0xFFFF);
+  
+        HAL_UART_Transmit(&hlpuart1, (uint8_t *) &width_str, u16_to_dec(rx_buf[i], width_str), 0xFFFF);
+        HAL_UART_Transmit(&hlpuart1, (uint8_t *)&message1, message1_len, 0xFFFF);
       }
+      // for (uint32_t i = 0; i < rx_len; i++) {
+      //   // uint8_t vals[] = {(rx_buf[i] >> 4) + 48, (rx_buf[i] % 16) + 48};
+      //   u8_to_hex(rx_buf[i], hex_out);
+      //   HAL_UART_Transmit(&hlpuart1, (uint8_t *) hex_out, 2, 0xFFFF);
+      // }
       HAL_UART_Transmit(&hlpuart1, (uint8_t *)&message1, message1_len, 0xFFFF);
+
+      HAL_TIM_IC_Start_DMA(&htim2, TIM_CHANNEL_2, (uint32_t *)rx_widths, RX_SYMBOLS);  /* re-arm */
     }
+
+    // if (rx_done)
+    // {
+    //   DecodeWidths();
+    //   HAL_UART_Transmit(&hlpuart1, (uint8_t *)message0, message0_len, 0xFFFF);
+    //   for (uint32_t i = 0; i < rx_len; i++)
+    //   {
+    //     u8_to_hex(rx_buf[i], hex_out);
+    //     HAL_UART_Transmit(&hlpuart1, hex_out, 2, 0xFFFF);   /* 2, not 3 */
+    //   }
+    //   HAL_UART_Transmit(&hlpuart1, (uint8_t *)message1, message1_len, 0xFFFF);
+
+    //   HAL_TIM_IC_Start_DMA(&htim2, TIM_CHANNEL_2, (uint32_t *)rx_widths, RX_SYMBOLS);  /* re-arm */
+    // }
     
     
     // HAL_UART_Transmit(&hlpuart1, (uint8_t *)&message0, message0_len, 0xFFFF);
@@ -388,21 +427,7 @@ static void MX_TIM2_Init(void)
   }
   /* USER CODE BEGIN TIM2_Init 2 */
 
-  sConfigIC.ICPolarity = TIM_INPUTCHANNELPOLARITY_FALLING;   // CH1
-  sConfigIC.ICSelection = TIM_ICSELECTION_DIRECTTI;
-  HAL_TIM_IC_ConfigChannel(&htim2, &sConfigIC, TIM_CHANNEL_1);
-
-  sConfigIC.ICPolarity = TIM_INPUTCHANNELPOLARITY_RISING;    // CH2
-  sConfigIC.ICSelection = TIM_ICSELECTION_INDIRECTTI;
-  HAL_TIM_IC_ConfigChannel(&htim2, &sConfigIC, TIM_CHANNEL_2);
-
-  TIM_SlaveConfigTypeDef sSlave = {0};
-  sSlave.SlaveMode = TIM_SLAVEMODE_RESET;
-  sSlave.InputTrigger = TIM_TS_TI1FP1;
-  sSlave.TriggerPolarity = TIM_INPUTCHANNELPOLARITY_FALLING;
-  sSlave.TriggerPrescaler = TIM_ICPSC_DIV1;
-  sSlave.TriggerFilter = 0;
-  HAL_TIM_SlaveConfigSynchro(&htim2, &sSlave);
+  
 
   /* USER CODE END TIM2_Init 2 */
 
