@@ -85,8 +85,8 @@ static const uint16_t duty_lut[5] = {
 };
 
 static uint8_t Source[] = { 0x01, 0x0F };   /* your bit pattern */
-#define NUM_WORDS   (sizeof(Source) / sizeof(Source[0]))
-#define NUM_SYMBOLS (NUM_WORDS * SYMBOLS_PER_WORD)
+#define NUM_WORDS   256//(sizeof(Source) / sizeof(Source[0]))
+#define NUM_SYMBOLS (NUM_WORDS * 8)//SYMBOLS_PER_WORD)
 static uint16_t pwm_buf[256*8];
 
 static void BuildPwmBuffer(uint8_t* src, uint8_t src_len) {
@@ -110,25 +110,26 @@ static void BuildPwmBuffer(uint8_t* src, uint8_t src_len) {
 	for (uint8_t bit = 1; bit < 8; bit++) {
 		pwm_buf[8*src_len+bit] = duty_lut[4];
 	}
-	if (src_len < 255) {
-		for (uint32_t k = src_len + 1; k < 256; k++) {
-			for (uint8_t bit = 0; bit < 8; bit++) {
-				pwm_buf[8*k+bit] = duty_lut[4];
-			}
-		}
-	}
-}
-
-
-/*
-  This function is called when the DMA transfer is completed
-*/
-void HAL_TIM_PWM_PulseFinishedCallback(TIM_HandleTypeDef *htim) {
-  if (htim->Instance == TIM2) {
-    HAL_TIM_PWM_Stop_DMA(&htim2, TIM_CHANNEL_1);
-    tx_busy = 0;
+	// if (src_len < 256) {
+  for (uint32_t k = src_len + 1; k < 256; k++) {
+    for (uint8_t bit = 0; bit < 8; bit++) {
+      pwm_buf[8*k+bit] = duty_lut[4];
+    }
   }
+	// }
 }
+
+
+// /*
+//   This function is called when the DMA transfer is completed
+// */
+// void HAL_TIM_PWM_PulseFinishedCallback(TIM_HandleTypeDef *htim) {
+//   if (htim->Instance == TIM2) {
+//     // HAL_TIM_PWM_Stop_DMA(&htim2, TIM_CHANNEL_1);
+//     __HAL_TIM_DISABLE_DMA(&htim2, TIM_DMA_CC1);
+//     tx_busy = 0;
+//   }
+// }
 
 /*
   This function is called to send a new string of PWM data once
@@ -138,9 +139,20 @@ HAL_StatusTypeDef TransmitPWM(uint8_t* src, uint8_t src_len) {
 
   BuildPwmBuffer(src, src_len);
   tx_busy = 1;
-  HAL_StatusTypeDef ret = HAL_TIM_PWM_Start_DMA(&htim2, TIM_CHANNEL_1, (uint32_t *)pwm_buf, NUM_SYMBOLS);
-  if (ret != HAL_OK)
-    Error_Handler();
+  // HAL_StatusTypeDef ret = HAL_TIM_PWM_Start_DMA(&htim2, TIM_CHANNEL_1, (uint32_t *)pwm_buf, NUM_SYMBOLS);
+
+  HAL_StatusTypeDef ret = HAL_DMA_Start_IT(&hdma_tim2_ch1,
+                                           (uint32_t)pwm_buf,
+                                           (uint32_t)&htim2.Instance->CCR1,
+                                           NUM_SYMBOLS);
+  if (ret != HAL_OK) {
+    // Error_Handler();
+    tx_busy = 0;
+    return ret;
+  }
+
+    
+  __HAL_TIM_ENABLE_DMA(&htim2, TIM_DMA_CC1);
   // __HAL_DMA_DISABLE_IT(&hdma_tim2_ch1, DMA_IT_TC | DMA_IT_HT | DMA_IT_TE);
   return ret;
 }
@@ -190,6 +202,12 @@ int main(void)
   // BuildPwmBuffer(Source, 2);
   // if (HAL_TIM_PWM_Start_DMA(&htim2, TIM_CHANNEL_1, (uint32_t *)pwm_buf, NUM_SYMBOLS) != HAL_OK)
   //   Error_Handler();
+
+  hdma_tim2_ch1.XferCpltCallback = DmaXferCompleteCallback;
+
+  __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, 0);   // CCR=0 in PWM2 => output always active (high)
+  if (HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_1) != HAL_OK)
+    Error_Handler();
   // __HAL_DMA_DISABLE_IT(&hdma_tim2_ch1, DMA_IT_TC | DMA_IT_HT | DMA_IT_TE);
 
 //  __HAL_TIM_ENABLE_OCxPRELOAD(&htim2, TIM_CHANNEL_1);
@@ -374,6 +392,8 @@ static void MX_GPIO_Init(void)
 void DmaXferCompleteCallback(DMA_HandleTypeDef *hdma)
 {
   //Code will reach here if the Transfer completes
+  __HAL_TIM_DISABLE_DMA(&htim2, TIM_DMA_CC1);  // stop CC1 DMA requests
+  tx_busy = 0;                                  // CCR1 still holds the last word (0) -> line stays high
   __NOP();
 }
 
