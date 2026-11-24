@@ -172,6 +172,7 @@ static uint8_t DecodeWidths(uint8_t mode)
       break;
     }
   }
+  rx_len = (rx_count - start_idx - 1) / 8;
 
   // Loop by byte
   for (uint16_t j = 0; j < RX_BYTES - ((start_idx+1)/8); j++) {
@@ -193,8 +194,10 @@ static uint8_t DecodeWidths(uint8_t mode)
     
     // Write byte
     rx_buf[j] = val;
-    rx_len = j + 1;
+    // rx_len = j + 1;
   }
+
+  
 
   // No stop bit detected, deassert rx_done and return error
   rx_done = 0;
@@ -322,7 +325,7 @@ int main(void)
 
       HAL_UART_Transmit(&hlpuart1, (uint8_t *)&message0, message0_len, 0xFFFF);
 
-      for (uint32_t i = 0; i < rx_len + 1; i++) {
+      for (uint32_t i = 0; i < rx_len; i++) {
 
   
         u8_to_hex(rx_buf[i], hex_out);
