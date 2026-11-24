@@ -114,25 +114,106 @@ static void MX_TIM2_Init(void);
 //   rx_done = 0;
 // }
 
-#define RX_SYMBOLS 17
+#define RX_SYMBOLS 1024
+#define RX_BYTES   (RX_SYMBOLS / 8)
 static uint16_t rx_widths[RX_SYMBOLS];
-static uint8_t  rx_buf[2];
+static uint8_t rx_bits[RX_SYMBOLS];
+static uint8_t  rx_buf[RX_BYTES];
 static uint32_t rx_len;
 
-static void DecodeWidths(void)
-{
-  rx_len = (RX_SYMBOLS - 1) / 8;            /* 2 bytes */
-  for (uint32_t j = 0; j < rx_len; j++)
-  {
-    uint8_t val = 0;
-    for (uint32_t k = 0; k < 8; k++)
-    {
-      uint16_t w = rx_widths[8 * j + k];
-      val = (uint8_t)((val << 1) | (w < 32 ? 1U : 0U));   /* MSB first */
-    }
-    rx_buf[j] = val;
+
+/*
+  b = 0: 0 bit
+  b = 1: 1 bit; Console stop
+  b = 2: Controller stop
+  b = 3: HIGH
+  b = 4: LOW
+*/
+static void DiscreteWidths(void) {
+  for (int i = 0; i < RX_SYMBOLS; i++) {
+    uint16_t w = rx_widths[i];
+    if      (w < 12)  rx_bits[i] = 4;
+    else if (w < 24)  rx_bits[i] = 0;
+    else if (w < 40)  rx_bits[i] = 1;
+    else if (w < 56)  rx_bits[i] = 2;
+    else              rx_bits[i] = 3;
   }
+}
+
+/*
+  Mode 0: Detect console stop bit
+  Mode 1: Detect controller stop bit
+
+  Errors
+  0: success
+  1: invalid stop bit input
+  2: no stop bit in rx_widths
+  3: # of contiguous data bits not divisible by 8 (not including the stop bit)
+*/
+static uint8_t DecodeWidths(uint8_t mode) 
+{
+  // Set stop bit
+  uint8_t stop_bit = mode + 1;
+  if (stop_bit > 2 || stop_bit < 1) return 1;
+
+  DiscreteWidths();
+
+  // Get start index
+  uint16_t start_idx = 0;
+  for (int i = 0; i < RX_SYMBOLS; i++) {
+    if (rx_bits[i] < 2) {
+      start_idx = i;
+      break;
+    }
+  }
+
+  // Loop by byte
+  for (uint16_t j = 0; j < RX_BYTES - ((start_idx+1)/8); j++) {
+    uint16_t k = start_idx + (j * 8);
+    uint8_t val = 0;
+    
+    // Loop by bit
+    for (int i = k; i < (k+8); i++) {
+      uint8_t bit = rx_bits[i];
+      if (bit < 2) val = (uint8_t)((val << 1) | bit);
+
+      // Return if stop bit followed by HIGH; also deassert rx_done
+      else if (i > 0 && bit == 3 && rx_bits[i] == stop_bit) {
+        rx_done = 0;
+        if ((i-k) > 1) return 3;
+        return 0;
+      }
+    }
+    
+    // Write byte
+    rx_buf[j] = val;
+    rx_len = j + 1;
+  }
+
+  // No stop bit detected, deassert rx_done and return error
   rx_done = 0;
+  return 2;
+
+
+  // uint16_t prev_width = rx_widths[0];
+  // for (int i = 1; i < 65536; i++) {
+  //   if (prev_width )
+  //   prev_width = rx_widths[i];
+  // }
+
+
+  // rx_len = 0;
+  // for (uint32_t j = 0; j < RX_BYTES; j++)
+  // {
+  //   uint8_t val = 0;
+  //   for (uint32_t k = 0; k < 8; k++)
+  //   {
+  //     uint16_t w = rx_widths[8 * j + k];
+  //     val = (uint8_t)((val << 1) | (w < 32 ? 1U : 0U));   /* MSB first */
+  //   }
+  //   rx_buf[j] = val;
+  // }
+  // rx_done = 0;
 }
 
 void HAL_TIM_IC_CaptureCallback(TIM_HandleTypeDef *htim)
@@ -165,13 +246,13 @@ uint8_t u16_to_dec(uint16_t value, uint8_t buf[6])
     return n;
 }
 
-void u8_to_hex(uint8_t value, uint8_t buf[3])
+void u8_to_hex(uint8_t value, uint8_t buf[2])
 {
     static const uint8_t digits[] = "0123456789ABCDEF";
 
     buf[0] = digits[value >> 4];     /* high nibble */
     buf[1] = digits[value & 0x0F];   /* low nibble  */
-    buf[2] = '\0';
+    // buf[2] = '\0';
 }
 
 /* USER CODE END 0 */
@@ -218,6 +299,8 @@ int main(void)
   int message2_len = strlen(message2);
   char message3[] = "ERROR \n";
   int message3_len = strlen(message3);
+  char message4[] = ", ";
+  int message4_len = strlen(message4);
 
   if (HAL_TIM_IC_Start(&htim2, TIM_CHANNEL_1) == HAL_ERROR) HAL_UART_Transmit(&hlpuart1, (uint8_t *)&message2, message2_len, 0xFFFF);
   if (HAL_TIM_IC_Start_DMA(&htim2, TIM_CHANNEL_2, (uint32_t *)rx_widths, RX_SYMBOLS) == HAL_ERROR) HAL_UART_Transmit(&hlpuart1, (uint8_t *)&message3, message3_len, 0xFFFF);
@@ -237,18 +320,21 @@ int main(void)
     // HAL_UART_Transmit(&hlpuart1, (uint8_t *)&message2, message2_len, 0xFFFF);
     
     uint8_t width_str[6];
-    uint8_t hex_out[3];
+    uint8_t hex_out[2];
 
     if (rx_done) 
     {
       HAL_UART_Transmit(&hlpuart1, (uint8_t *)&message0, message0_len, 0xFFFF);
-      DecodeWidths();
 
-      for (uint32_t i = 0; i < RX_SYMBOLS; i++) {
+      DecodeWidths(0);
+
+      for (uint32_t i = 0; i < rx_len + 1; i++) {
 
   
-        HAL_UART_Transmit(&hlpuart1, (uint8_t *) &width_str, u16_to_dec(rx_buf[i], width_str), 0xFFFF);
-        HAL_UART_Transmit(&hlpuart1, (uint8_t *)&message1, message1_len, 0xFFFF);
+        u8_to_hex(rx_buf[i], hex_out);
+        // HAL_UART_Transmit(&hlpuart1, (uint8_t *) &width_str, u16_to_dec(rx_buf[i], width_str), 0xFFFF);
+        HAL_UART_Transmit(&hlpuart1, (uint8_t *)&hex_out, 3, 0xFFFF);
+        HAL_UART_Transmit(&hlpuart1, (uint8_t *)&message4, message4_len, 0xFFFF);
       }
       // for (uint32_t i = 0; i < rx_len; i++) {
       //   // uint8_t vals[] = {(rx_buf[i] >> 4) + 48, (rx_buf[i] % 16) + 48};
