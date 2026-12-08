@@ -281,6 +281,14 @@ int main(void)
 
   char message0[] = "Hi!!! \n";
 
+  TransmitPWM(JOYBUS_CH1, probe_command_tx, sizeof(probe_command_tx), CONTROLLER_STOP_BIT);
+  HAL_Delay(2000);
+  TransmitPWM(JOYBUS_CH1, probe_command_tx, sizeof(probe_command_tx), CONTROLLER_STOP_BIT);
+  HAL_Delay(2000);
+  TransmitPWM(JOYBUS_CH1, probe_command_tx, sizeof(probe_command_tx), CONTROLLER_STOP_BIT);
+  HAL_Delay(2000);
+
+
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -293,7 +301,7 @@ int main(void)
 
     HAL_Delay(2000);
     HAL_UART_Transmit(&huart6, (uint8_t *)&message0, strlen(message0), 0xFFFF);
-    TransmitPWM(JOYBUS_CH1, probe_command_tx, sizeof(probe_command_tx), CONTROLLER_STOP_BIT);
+    TransmitPWM(JOYBUS_CH1, poll_command_tx, sizeof(poll_command_tx), CONTROLLER_STOP_BIT);
 
   }
   /* USER CODE END 3 */
