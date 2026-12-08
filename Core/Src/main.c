@@ -470,27 +470,27 @@ static uint8_t JoybusTransaction(uint8_t port, uint8_t *cmd, uint8_t cmd_len)
 /* Prints "<code> <port> <label>: 0xAA, BB, ...\n" */
 static void PrintResult(uint8_t port, const char *label, uint8_t ret)
 {
-  uint8_t hex_out[2];
+  // uint8_t hex_out[2];
 
-  u8_to_hex(ret, hex_out);
-  HAL_UART_Transmit(&huart6, hex_out, 2, 0xFFFF);
-  UartPrint(" ");
-  UartPrint(rx_port_name[port]);
-  UartPrint(" ");
-  UartPrint(label);
-  UartPrint(": 0x");
+  // u8_to_hex(ret, hex_out);
+  // HAL_UART_Transmit(&huart6, hex_out, 2, 0xFFFF);
+  // UartPrint(" ");
+  // UartPrint(rx_port_name[port]);
+  // UartPrint(" ");
+  // UartPrint(label);
+  // UartPrint(": 0x");
 
-  for (uint32_t i = 0; i < rx_len; i++) {
-    u8_to_hex(rx_buf[i], hex_out);
-    HAL_UART_Transmit(&huart6, hex_out, 2, 0xFFFF);
-    UartPrint(", ");
-  }
-  UartPrint("\n");
+  // for (uint32_t i = 0; i < rx_len; i++) {
+  //   u8_to_hex(rx_buf[i], hex_out);
+  //   HAL_UART_Transmit(&huart6, hex_out, 2, 0xFFFF);
+  //   UartPrint(", ");
+  // }
+  // UartPrint("\n");
 }
 
 static void UartPrint(const char *s)
 {
-  HAL_UART_Transmit(&huart6, (uint8_t *)s, strlen(s), 0xFFFF);
+  // HAL_UART_Transmit(&huart6, (uint8_t *)s, strlen(s), 0xFFFF);
 }
 
 /* Writes the decimal representation of value into buf as a null-terminated
@@ -546,15 +546,16 @@ static uint8_t controller_uart_start[2] = {0xAA, 0x55};
 
 static void TransmitControllerState(uint8_t port) {
   uint8_t sums[2] = {0, 0};
-  uint8_t uart_tx_buf[12];
+  uint8_t uart_tx_buf[13];
   uart_tx_buf[0] = controller_uart_start[0];
   uart_tx_buf[1] = controller_uart_start[1];
+  uart_tx_buf[2] = port;
   for (int i = 0; i < 8; i++) {
     sums[i%2] += rx_buf[i];
-    uart_tx_buf[2+i] = rx_buf[i];
+    uart_tx_buf[3+i] = rx_buf[i];
   }
-  uart_tx_buf[10] = sums[0];
-  uart_tx_buf[11] = sums[1];
+  uart_tx_buf[11] = sums[0];
+  uart_tx_buf[12] = sums[1];
   HAL_UART_Transmit(&huart6, uart_tx_buf, sizeof(uart_tx_buf), 0xFFFF);
 }
 
@@ -568,23 +569,18 @@ static void TransmitControllerState(uint8_t port) {
 */
 uint8_t ObserveTransaction(uint8_t port, uint8_t ret) {
 
-  // On error, decrement controller state and return error
-  if (ret > 0) {
-    if (controller_state[port] > 0) 
-      controller_state[port] -= 1;
-    return 16;
-  }
+  
 
   // Poll Operation
   if(rx_len == 8) {
     // Check first two bytes of poll response
     if(
-      (poll_byte_masks_1[0] | rx_buf[0]) == poll_byte_masks_1[0] && (poll_byte_masks_1[1] & rx_buf[1]) == poll_byte_masks_1[1] && // regular polling
-      (poll_byte_masks_2[0] | rx_buf[0]) == poll_byte_masks_2[0] && (poll_byte_masks_2[1] & rx_buf[1]) == poll_byte_masks_2[1]    // polling but for my weird controller
+      ((poll_byte_masks_1[0] | rx_buf[0]) == poll_byte_masks_1[0] && (poll_byte_masks_1[1] & rx_buf[1]) == poll_byte_masks_1[1]) || // regular polling
+      ((poll_byte_masks_2[0] | rx_buf[0]) == poll_byte_masks_2[0] && (poll_byte_masks_2[1] & rx_buf[1]) == poll_byte_masks_2[1])    // polling but for my weird controller
     ) {
       controller_state[port] = 2;
-      // TransmitControllerState(port);
-      return 0;
+      TransmitControllerState(port);
+      return 1;
     }
     
     return 16;
@@ -593,11 +589,16 @@ uint8_t ObserveTransaction(uint8_t port, uint8_t ret) {
   // Probe Operation
   if (rx_len == 3 || current_operation == 1) {
     controller_state[port] = 1;
-    return 1;
+    return 0;
   }
 
-  // No matched operation, 
-  return 16;
+  // On error, decrement controller state and return error
+  if (controller_state[port] > 0) 
+      controller_state[port] -= 1;
+    return 16;
+  // if (ret > 0) {
+    
+  // }
 }
 
 
