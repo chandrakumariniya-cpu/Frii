@@ -124,7 +124,7 @@ int main(void)
   while (1)
   {
 
-    HAL_UART_Transmit(&hlpuart1, (uint8_t *)&message0, strlen(message0_len), 0xFFFF);
+    HAL_UART_Transmit(&huart6, (uint8_t *)&message0, strlen(message0), 0xFFFF);
     HAL_Delay (1000);
     /* USER CODE END WHILE */
 

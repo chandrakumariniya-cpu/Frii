@@ -22,7 +22,6 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <string.h>
-
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -56,6 +55,8 @@ UART_HandleTypeDef huart6;
 
 /* USER CODE BEGIN PV */
 
+volatile uint8_t tx_busy = 0;
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -74,6 +75,129 @@ static void MX_TIM4_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+
+void DmaXferCompleteCallback(DMA_HandleTypeDef *hdma);
+void DmaXferErrorCallback(DMA_HandleTypeDef *hdma);
+
+#define PWM_PERIOD   64U                 /* TIM3 ARR + 1 (Period = 63 in .ioc) */
+
+/*
+  TIM3 CH1..CH4 drive the four controller ports. All four CCRs are reloaded
+  together on every TIM3 update event by a single DMA burst (TIM3_CH4/UP,
+  DMA1 Stream2) writing CCR1, CCR2, CCR3, CCR4 through TIM3->DMAR.
+  So pwm_buf is interleaved: [sym0: ch1 ch2 ch3 ch4][sym1: ch1 ch2 ch3 ch4]...
+*/
+#define PWM_NUM_CH   4U
+#define JOYBUS_CH1   0U                  /* TIM3_CH1 - PA6 */
+#define JOYBUS_CH2   1U                  /* TIM3_CH2 - PA7 */
+#define JOYBUS_CH3   2U                  /* TIM3_CH3 - PB0 */
+#define JOYBUS_CH4   3U                  /* TIM3_CH4 - PB1 */
+
+// Note: This uses PWM mode 2 w/ inverted duty cycles
+static const uint16_t duty_lut[5] = {
+		PWM_PERIOD * 3 / 4,	// 25%  duty cycle, 0 bit
+		PWM_PERIOD / 4,	    // 75%  duty cycle, 1 bit
+		PWM_PERIOD / 2,		  // 50%  duty cycle, Controller stop bit
+		PWM_PERIOD / 4,     // 75%  duty cycle, First Console stop bit
+		0         					// 100% duty cycle, Second Console stop bit, IDLE bit
+};
+
+static uint8_t Source[] = { 0x01, 0x0F };   /* your bit pattern */
+#define NUM_WORDS   256
+#define NUM_SYMBOLS (NUM_WORDS * 8)
+static uint16_t pwm_buf[NUM_SYMBOLS * PWM_NUM_CH];
+
+/* Access symbol 'sym' of channel 'ch' in the interleaved buffer */
+#define PWM_BUF(sym, ch)  pwm_buf[((sym) * PWM_NUM_CH) + (ch)]
+
+static void BuildPwmBuffer(uint8_t ch, uint8_t* src, uint8_t src_len) {
+	// Truncate src_len so we can include the stop bits
+	src_len = (src_len > 255) ? 255 : src_len;
+
+	// Fill DMA buffer with source (MSB first)
+	for (uint32_t k = 0; k < src_len; k++) {
+		uint8_t sym = src[k];
+		for (uint8_t bit = 0; bit < 8; bit++) {
+			PWM_BUF((8*k)+(7-bit), ch) = duty_lut[(sym >> bit) & 0x1];
+		}
+	}
+
+	// Include Console stop bit
+	PWM_BUF(8*src_len, ch) = duty_lut[3];
+
+	// Fill Rest of buffer with secondary stop bits (100% high)
+	for (uint8_t bit = 1; bit < 8; bit++) {
+		PWM_BUF(8*src_len+bit, ch) = duty_lut[4];
+	}
+  for (uint32_t k = src_len + 1; k < NUM_WORDS; k++) {
+    for (uint8_t bit = 0; bit < 8; bit++) {
+      PWM_BUF(8*k+bit, ch) = duty_lut[4];
+    }
+  }
+}
+
+/*
+  Fill one channel of the buffer with IDLE (line released / high) so that
+  channel sends nothing while the DMA burst runs for the others.
+*/
+static void ClearPwmChannel(uint8_t ch) {
+  for (uint32_t s = 0; s < NUM_SYMBOLS; s++) {
+    PWM_BUF(s, ch) = duty_lut[4];
+  }
+}
+
+/*
+  Joybus is open-drain with an external pull-up, so the TIM3 output pins must
+  only pull low and release, never drive high. CubeMX generates these pins as
+  AF push-pull in HAL_TIM_MspPostInit(), so they are switched to AF open-drain
+  here (called from USER CODE 2, so it survives regeneration).
+*/
+static void JoybusPinsOpenDrain(void) {
+  GPIO_InitTypeDef GPIO_InitStruct = {0};
+  GPIO_InitStruct.Mode = GPIO_MODE_AF_OD;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+  GPIO_InitStruct.Alternate = GPIO_AF2_TIM3;
+
+  GPIO_InitStruct.Pin = GPIO_PIN_6 | GPIO_PIN_7;      /* TIM3_CH1, TIM3_CH2 */
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+  GPIO_InitStruct.Pin = GPIO_PIN_0 | GPIO_PIN_1;      /* TIM3_CH3, TIM3_CH4 */
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+}
+
+/*
+  This function is called to send a new string of PWM data once on one
+  channel. The other three channels are held idle for this transfer.
+*/
+HAL_StatusTypeDef TransmitPWM(uint8_t ch, uint8_t* src, uint8_t src_len) {
+  if (tx_busy) return HAL_BUSY;
+  if (ch >= PWM_NUM_CH) return HAL_ERROR;
+
+  for (uint8_t c = 0; c < PWM_NUM_CH; c++) {
+    if (c == ch) {
+      BuildPwmBuffer(c, src, src_len);
+    } else {
+      ClearPwmChannel(c);
+    }
+  }
+  tx_busy = 1;
+
+  // Burst: start at CCR1, write 4 registers (CCR1..CCR4) per update event
+  htim3.Instance->DCR = TIM_DMABASE_CCR1 | TIM_DMABURSTLENGTH_4TRANSFERS;
+
+  HAL_StatusTypeDef ret = HAL_DMA_Start_IT(&hdma_tim3_ch4_up,
+                                           (uint32_t)pwm_buf,
+                                           (uint32_t)&htim3.Instance->DMAR,
+                                           NUM_SYMBOLS * PWM_NUM_CH);
+  if (ret != HAL_OK) {
+    tx_busy = 0;
+    return ret;
+  }
+
+  __HAL_TIM_ENABLE_DMA(&htim3, TIM_DMA_UPDATE);
+  return ret;
+}
 
 /* USER CODE END 0 */
 
@@ -115,7 +239,31 @@ int main(void)
   MX_TIM4_Init();
   /* USER CODE BEGIN 2 */
 
-    char message0[] = "Hi!!! \n";
+  JoybusPinsOpenDrain();
+
+  hdma_tim3_ch4_up.XferCpltCallback  = DmaXferCompleteCallback;
+  hdma_tim3_ch4_up.XferErrorCallback = DmaXferErrorCallback;
+
+  // CCR=0 in PWM2 => output always high (released). Forced here for every
+  // channel regardless of the Pulse values in the .ioc.
+  __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, 0);
+  __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, 0);
+  __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_3, 0);
+  __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_4, 0);
+  htim3.Instance->EGR = TIM_EGR_UG;   // load the preloaded CCRs now (UDE is off, no DMA)
+
+  // Start all four outputs so every port idles high instead of floating
+  if (HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1) != HAL_OK)
+    Error_Handler();
+  if (HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_2) != HAL_OK)
+    Error_Handler();
+  if (HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_3) != HAL_OK)
+    Error_Handler();
+  if (HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_4) != HAL_OK)
+    Error_Handler();
+
+
+  char message0[] = "Hi!!! \n";
 
   /* USER CODE END 2 */
 
@@ -127,8 +275,10 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
 
+    HAL_Delay(2000);
     HAL_UART_Transmit(&huart6, (uint8_t *)&message0, strlen(message0), 0xFFFF);
-    HAL_Delay (1000);
+    TransmitPWM(JOYBUS_CH1, Source, 2);
+
   }
   /* USER CODE END 3 */
 }
@@ -386,7 +536,6 @@ static void MX_TIM3_Init(void)
   {
     Error_Handler();
   }
-  sConfigOC.Pulse = 16;
   if (HAL_TIM_PWM_ConfigChannel(&htim3, &sConfigOC, TIM_CHANNEL_4) != HAL_OK)
   {
     Error_Handler();
@@ -616,6 +765,21 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+
+void DmaXferCompleteCallback(DMA_HandleTypeDef *hdma)
+{
+  //Code will reach here if the Transfer completes
+  __HAL_TIM_DISABLE_DMA(&htim3, TIM_DMA_UPDATE);  // stop update DMA requests
+  tx_busy = 0;                                     // CCRs still hold the last burst (0) -> lines stay high
+  __NOP();
+}
+
+void DmaXferErrorCallback(DMA_HandleTypeDef *hdma)
+{
+  // Don't leave tx_busy stuck if the DMA faults; the next TransmitPWM restarts cleanly
+  __HAL_TIM_DISABLE_DMA(&htim3, TIM_DMA_UPDATE);
+  tx_busy = 0;
+}
 
 /* USER CODE END 4 */
 
