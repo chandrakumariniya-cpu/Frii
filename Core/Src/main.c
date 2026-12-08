@@ -90,7 +90,7 @@
 /* ---------------- Transactions ---------------- */
 #define RX_TIMEOUT_MS   10U     /* max wait for a capture (reply + ~4.1 ms frame timeout) */
 #define TX_TIMEOUT_MS   20U     /* max wait for TransmitPWM's DMA to finish (~8.2 ms) */
-#define POLL_PERIOD_MS  1000U   /* delay between polling rounds */
+#define POLL_PERIOD_MS  20U   /* delay between polling rounds */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -540,6 +540,7 @@ volatile uint8_t current_operation = 0;
 volatile uint8_t controller_state[4]       = {0, 0, 0, 0}; 
 static uint8_t poll_byte_masks_1[2] = {0b00011111, 0b10000000};
 static uint8_t poll_byte_masks_2[2] = {0b00111111, 0b10000000};
+static uint8_t controller_registered_mask = 0b10000000;
 
 
 static uint8_t controller_uart_start[2] = {0xAA, 0x55};
@@ -549,7 +550,7 @@ static void TransmitControllerState(uint8_t port) {
   uint8_t uart_tx_buf[13];
   uart_tx_buf[0] = controller_uart_start[0];
   uart_tx_buf[1] = controller_uart_start[1];
-  uart_tx_buf[2] = port;
+  uart_tx_buf[2] = port | ((controller_state[port] == 2) ? controller_registered_mask : 0); // MSB in this byte indicates whether the controller is registered or no
   for (int i = 0; i < 8; i++) {
     sums[i%2] += rx_buf[i];
     uart_tx_buf[3+i] = rx_buf[i];
@@ -587,15 +588,25 @@ uint8_t ObserveTransaction(uint8_t port, uint8_t ret) {
   }
 
   // Probe Operation
-  if (rx_len == 3 || current_operation == 1) {
+  if (current_operation == 1) {
     controller_state[port] = 1;
-    return 0;
+    if (rx_len == 3) {
+      return 0;
+    }
   }
 
   // On error, decrement controller state and return error
-  if (controller_state[port] > 0) 
+  if (controller_state[port] > 0) {
       controller_state[port] -= 1;
-    return 16;
+  }
+
+  // Transmit a signal to indicate that the controller is disconnected
+  if (controller_state[port] == 0) {
+    TransmitControllerState(port);
+  }
+
+
+  return 16;
   // if (ret > 0) {
     
   // }
@@ -722,10 +733,12 @@ int main(void)
       if (ret > 16) {
         UartPrint("Transaction Output Invalid\n");
       }
-      current_operation = 0;      
+      current_operation = 0;    
+      
+      HAL_Delay(POLL_PERIOD_MS);
     }
 
-    HAL_Delay(POLL_PERIOD_MS);
+    
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
