@@ -102,7 +102,22 @@ static const uint16_t duty_lut[5] = {
 		0         					// 100% duty cycle, Second Console stop bit, IDLE bit
 };
 
-static uint8_t Source[] = { 0x01, 0x0F };   /* your bit pattern */
+#define CONSOLE_STOP_BIT (0)
+#define CONTROLLER_STOP_BIT (1)
+static const uint16_t stopbit_lut[2] = {
+  3,  // console stop bit
+  2   // controller stop bit
+};
+
+/* 
+  Output patterns go here :3
+*/
+static uint8_t Source_tx[]        = { 0x01, 0x0F };   /* your bit pattern */
+static uint8_t probe_command_tx[] = { 0x00 };
+static uint8_t poll_command_tx[]  = { 0x40, 0x03, 0x02};   
+
+
+
 #define NUM_WORDS   256
 #define NUM_SYMBOLS (NUM_WORDS * 8)
 static uint16_t pwm_buf[NUM_SYMBOLS * PWM_NUM_CH];
@@ -110,7 +125,7 @@ static uint16_t pwm_buf[NUM_SYMBOLS * PWM_NUM_CH];
 /* Access symbol 'sym' of channel 'ch' in the interleaved buffer */
 #define PWM_BUF(sym, ch)  pwm_buf[((sym) * PWM_NUM_CH) + (ch)]
 
-static void BuildPwmBuffer(uint8_t ch, uint8_t* src, uint8_t src_len) {
+static void BuildPwmBuffer(uint8_t ch, uint8_t* src, uint8_t src_len, uint8_t stop_type) {
 	// Truncate src_len so we can include the stop bits
 	src_len = (src_len > 255) ? 255 : src_len;
 
@@ -123,7 +138,8 @@ static void BuildPwmBuffer(uint8_t ch, uint8_t* src, uint8_t src_len) {
 	}
 
 	// Include Console stop bit
-	PWM_BUF(8*src_len, ch) = duty_lut[3];
+  PWM_BUF(8*src_len, ch) = duty_lut[stopbit_lut[stop_type]];
+	
 
 	// Fill Rest of buffer with secondary stop bits (100% high)
 	for (uint8_t bit = 1; bit < 8; bit++) {
@@ -170,13 +186,13 @@ static void JoybusPinsOpenDrain(void) {
   This function is called to send a new string of PWM data once on one
   channel. The other three channels are held idle for this transfer.
 */
-HAL_StatusTypeDef TransmitPWM(uint8_t ch, uint8_t* src, uint8_t src_len) {
+HAL_StatusTypeDef TransmitPWM(uint8_t ch, uint8_t* src, uint8_t src_len, uint8_t stop_type) {
   if (tx_busy) return HAL_BUSY;
   if (ch >= PWM_NUM_CH) return HAL_ERROR;
 
   for (uint8_t c = 0; c < PWM_NUM_CH; c++) {
     if (c == ch) {
-      BuildPwmBuffer(c, src, src_len);
+      BuildPwmBuffer(c, src, src_len, stop_type);
     } else {
       ClearPwmChannel(c);
     }
@@ -277,7 +293,7 @@ int main(void)
 
     HAL_Delay(2000);
     HAL_UART_Transmit(&huart6, (uint8_t *)&message0, strlen(message0), 0xFFFF);
-    TransmitPWM(JOYBUS_CH1, Source, 2);
+    TransmitPWM(JOYBUS_CH1, probe_command_tx, sizeof(probe_command_tx), CONTROLLER_STOP_BIT);
 
   }
   /* USER CODE END 3 */
