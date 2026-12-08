@@ -3,17 +3,30 @@
   ******************************************************************************
   * @file           : main.c
   * @brief          : Main program body
-  *                   Four-port Joybus receiver, ported from the STM32L031
-  *                   Joybus_Receive project.
+  *                   Four-port Joybus host (GameCube controller transactions).
   *
-  *                   Port 1: TIM1 CH1 (PA8)    Port 2: TIM2 CH1 (PA5)
-  *                   Port 3: TIM4 CH1 (PB6)    Port 4: TIM5 CH1 (PA0)
+  *                   TX: TIM3 CH1..CH4 PWM, all four CCRs reloaded together by
+  *                       one DMA burst (TIM3_CH4/UP, DMA1 Stream2).
+  *                   RX: TIM1/TIM2/TIM4/TIM5 CH1 input capture. On each port,
+  *                       the low time of every bit is captured by CH2 (indirect
+  *                       TI1, rising edge) via DMA, with the counter reset on
+  *                       every falling edge. A counter overflow (~4.1 ms of
+  *                       idle line) marks the end of a frame.
   *
-  *                   On each port, the low-time width of every bit is captured
-  *                   by CH2 (indirect TI1, rising edge) via DMA, with the
-  *                   counter reset on every falling edge (slave reset mode,
-  *                   TI1FP1). A counter overflow (~4.1 ms of idle line) marks
-  *                   the end of a frame.
+  *                   TX and RX of a port share one line, so every capture
+  *                   starts with the echo of the command that was sent. The
+  *                   echo (8 symbols per command byte + 1 stop) is skipped
+  *                   before the controller's reply is decoded.
+  *
+  *                   UART output: "<code> <port> <Probe|Poll>: 0xAA, BB, ..."
+  *                   Codes: 00 ok
+  *                          01 invalid stop bit mode
+  *                          02 no stop bit found in the reply
+  *                          03 reply bit count not divisible by 8
+  *                          04 no reply after the echo (no controller?)
+  *                          05 echo stop bit not where expected
+  *                          06 transmitter busy / failed to start
+  *                          07 nothing captured (TX and RX not on one line?)
   ******************************************************************************
   * @attention
   *
@@ -37,17 +50,57 @@
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
+
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define RX_PORTS   4
-#define RX_SYMBOLS 1024
-#define RX_BYTES   (RX_SYMBOLS / 8)
+
+/* ---------------- Transmitter ---------------- */
+#define PWM_PERIOD   64U                 /* TIM3 ARR + 1 (Period = 63 in .ioc) */
+
+/*
+  TIM3 CH1..CH4 drive the four controller ports. All four CCRs are reloaded
+  together on every TIM3 update event by a single DMA burst (TIM3_CH4/UP,
+  DMA1 Stream2) writing CCR1, CCR2, CCR3, CCR4 through TIM3->DMAR.
+  So pwm_buf is interleaved: [sym0: ch1 ch2 ch3 ch4][sym1: ch1 ch2 ch3 ch4]...
+*/
+#define PWM_NUM_CH   4U
+#define JOYBUS_CH1   0U                  /* TIM3_CH1 - PA6 */
+#define JOYBUS_CH2   1U                  /* TIM3_CH2 - PA7 */
+#define JOYBUS_CH3   2U                  /* TIM3_CH3 - PB0 */
+#define JOYBUS_CH4   3U                  /* TIM3_CH4 - PB1 */
+
+#define CONSOLE_STOP_BIT (0)
+#define CONTROLLER_STOP_BIT (1)
+
+#define NUM_WORDS   256
+#define NUM_SYMBOLS (NUM_WORDS * 8)
+
+/* Stop bit type the transmitter sends, and the rx_bits symbol its echo decodes to
+   (1 us low -> 1, 2 us low -> 2) */
+#define TX_STOP_TYPE      CONTROLLER_STOP_BIT
+#define ECHO_STOP_SYMBOL  ((TX_STOP_TYPE == CONSOLE_STOP_BIT) ? 1U : 2U)
+
+/* ---------------- Receiver ---------------- */
+#define RX_PORTS        4
+#define RX_SYMBOLS      1024
+#define RX_BYTES        (RX_SYMBOLS / 8)
+
+/* ---------------- Transactions ---------------- */
+#define RX_TIMEOUT_MS   10U     /* max wait for a capture (reply + ~4.1 ms frame timeout) */
+#define TX_TIMEOUT_MS   20U     /* max wait for TransmitPWM's DMA to finish (~8.2 ms) */
+#define POLL_PERIOD_MS  1000U   /* delay between polling rounds */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
 /* USER CODE BEGIN PM */
+
+/* Access symbol 'sym' of channel 'ch' in the interleaved buffer */
+#define PWM_BUF(sym, ch)  pwm_buf[((sym) * PWM_NUM_CH) + (ch)]
+
+/* Number of captured symbols that are the echo of a command of 'len' bytes */
+#define ECHO_SYMBOLS(len) ((8U * (len)) + 1U)
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
@@ -65,15 +118,48 @@ DMA_HandleTypeDef hdma_tim5_ch2;
 UART_HandleTypeDef huart6;
 
 /* USER CODE BEGIN PV */
+
+volatile uint8_t tx_busy = 0;
+
+/* ---------------- Transmitter ---------------- */
+
+// Note: This uses PWM mode 2 w/ inverted duty cycles
+static const uint16_t duty_lut[5] = {
+		PWM_PERIOD * 3 / 4,	// 25%  duty cycle, 0 bit
+		PWM_PERIOD / 4,	    // 75%  duty cycle, 1 bit
+		PWM_PERIOD / 2,		  // 50%  duty cycle, Controller stop bit
+		PWM_PERIOD / 4,     // 75%  duty cycle, First Console stop bit
+		0         					// 100% duty cycle, Second Console stop bit, IDLE bit
+};
+
+static const uint16_t stopbit_lut[2] = {
+  3,  // console stop bit
+  2   // controller stop bit
+};
+
+/*
+  Output patterns go here :3
+*/
+static uint8_t probe_command_tx[] = { 0x00 };
+static uint8_t poll_command_tx[]  = { 0x40, 0x03, 0x02};
+
+static uint16_t pwm_buf[NUM_SYMBOLS * PWM_NUM_CH];
+
+/* ---------------- Receiver ---------------- */
+
 /* Timer used by each port; index 0 = Port 1 ... index 3 = Port 4 */
 static TIM_HandleTypeDef * const rx_htim[RX_PORTS] = {&htim1, &htim2, &htim4, &htim5};
 
+/* TIM3 channel that drives the same line as each receive port.
+   Verify against the board: Port N's RX pin and TX pin must be on one line. */
+static const uint8_t rx_tx_ch[RX_PORTS] = {JOYBUS_CH1, JOYBUS_CH2, JOYBUS_CH3, JOYBUS_CH4};
+
 /* Label printed for each port; edit to match the connector numbering on the board */
 static const char * const rx_port_name[RX_PORTS] = {
-  "Port 1 (PA8)",
-  "Port 2 (PA5)",
-  "Port 3 (PB6)",
-  "Port 4 (PA0)"
+  "Port 1 (RX PA8, TX PA6)",
+  "Port 2 (RX PA5, TX PA7)",
+  "Port 3 (RX PB6, TX PB0)",
+  "Port 4 (RX PA0, TX PB1)"
 };
 
 static uint16_t rx_widths[RX_PORTS][RX_SYMBOLS];  /* raw low-time widths per port (DMA) */
@@ -82,6 +168,7 @@ static uint8_t  rx_buf[RX_BYTES];                 /* decoded bytes (shared) */
 static uint32_t rx_len;                           /* number of decoded bytes */
 volatile uint8_t  rx_done[RX_PORTS];              /* set by ISR when a port's frame is ready */
 volatile uint16_t rx_count[RX_PORTS];             /* number of widths captured per port */
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -95,15 +182,124 @@ static void MX_TIM1_Init(void);
 static void MX_TIM5_Init(void);
 static void MX_TIM4_Init(void);
 /* USER CODE BEGIN PFP */
+
+/* Transmitter */
+void DmaXferCompleteCallback(DMA_HandleTypeDef *hdma);
+void DmaXferErrorCallback(DMA_HandleTypeDef *hdma);
+static void BuildPwmBuffer(uint8_t ch, uint8_t* src, uint8_t src_len, uint8_t stop_type);
+static void ClearPwmChannel(uint8_t ch);
+static void JoybusPinsOpenDrain(void);
+HAL_StatusTypeDef TransmitPWM(uint8_t ch, uint8_t* src, uint8_t src_len, uint8_t stop_type);
+
+/* Receiver */
 static int8_t PortFromTim(TIM_HandleTypeDef *htim);
 static void DiscreteWidths(uint8_t port);
-static uint8_t DecodeWidths(uint8_t port, uint8_t mode);
+static uint8_t DecodeWidths(uint8_t port, uint8_t mode, uint16_t skip);
+
+/* Transactions / output */
+static uint8_t JoybusTransaction(uint8_t port, uint8_t *cmd, uint8_t cmd_len);
+static void PrintResult(uint8_t port, const char *label, uint8_t ret);
+static void UartPrint(const char *s);
 uint8_t u16_to_dec(uint16_t value, uint8_t buf[6]);
 void u8_to_hex(uint8_t value, uint8_t buf[2]);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+
+/* ========================== Transmitter ========================== */
+
+static void BuildPwmBuffer(uint8_t ch, uint8_t* src, uint8_t src_len, uint8_t stop_type) {
+	// Truncate src_len so we can include the stop bits
+	src_len = (src_len > 255) ? 255 : src_len;
+
+	// Fill DMA buffer with source (MSB first)
+	for (uint32_t k = 0; k < src_len; k++) {
+		uint8_t sym = src[k];
+		for (uint8_t bit = 0; bit < 8; bit++) {
+			PWM_BUF((8*k)+(7-bit), ch) = duty_lut[(sym >> bit) & 0x1];
+		}
+	}
+
+	// Include Stop bit
+  PWM_BUF(8*src_len, ch) = duty_lut[stopbit_lut[stop_type]];
+
+
+	// Fill Rest of buffer with secondary stop bits (100% high)
+	for (uint8_t bit = 1; bit < 8; bit++) {
+		PWM_BUF(8*src_len+bit, ch) = duty_lut[4];
+	}
+  for (uint32_t k = src_len + 1; k < NUM_WORDS; k++) {
+    for (uint8_t bit = 0; bit < 8; bit++) {
+      PWM_BUF(8*k+bit, ch) = duty_lut[4];
+    }
+  }
+}
+
+/*
+  Fill one channel of the buffer with IDLE (line released / high) so that
+  channel sends nothing while the DMA burst runs for the others.
+*/
+static void ClearPwmChannel(uint8_t ch) {
+  for (uint32_t s = 0; s < NUM_SYMBOLS; s++) {
+    PWM_BUF(s, ch) = duty_lut[4];
+  }
+}
+
+/*
+  Joybus is open-drain with an external pull-up, so the TIM3 output pins must
+  only pull low and release, never drive high. CubeMX generates these pins as
+  AF push-pull in HAL_TIM_MspPostInit(), so they are switched to AF open-drain
+  here (called from USER CODE 2, so it survives regeneration).
+*/
+static void JoybusPinsOpenDrain(void) {
+  GPIO_InitTypeDef GPIO_InitStruct = {0};
+  GPIO_InitStruct.Mode = GPIO_MODE_AF_OD;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+  GPIO_InitStruct.Alternate = GPIO_AF2_TIM3;
+
+  GPIO_InitStruct.Pin = GPIO_PIN_6 | GPIO_PIN_7;      /* TIM3_CH1, TIM3_CH2 */
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+  GPIO_InitStruct.Pin = GPIO_PIN_0 | GPIO_PIN_1;      /* TIM3_CH3, TIM3_CH4 */
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+}
+
+/*
+  This function is called to send a new string of PWM data once on one
+  channel. The other three channels are held idle for this transfer.
+*/
+HAL_StatusTypeDef TransmitPWM(uint8_t ch, uint8_t* src, uint8_t src_len, uint8_t stop_type) {
+  if (tx_busy) return HAL_BUSY;
+  if (ch >= PWM_NUM_CH) return HAL_ERROR;
+
+  for (uint8_t c = 0; c < PWM_NUM_CH; c++) {
+    if (c == ch) {
+      BuildPwmBuffer(c, src, src_len, stop_type);
+    } else {
+      ClearPwmChannel(c);
+    }
+  }
+  tx_busy = 1;
+
+  // Burst: start at CCR1, write 4 registers (CCR1..CCR4) per update event
+  htim3.Instance->DCR = TIM_DMABASE_CCR1 | TIM_DMABURSTLENGTH_4TRANSFERS;
+
+  HAL_StatusTypeDef ret = HAL_DMA_Start_IT(&hdma_tim3_ch4_up,
+                                           (uint32_t)pwm_buf,
+                                           (uint32_t)&htim3.Instance->DMAR,
+                                           NUM_SYMBOLS * PWM_NUM_CH);
+  if (ret != HAL_OK) {
+    tx_busy = 0;
+    return ret;
+  }
+
+  __HAL_TIM_ENABLE_DMA(&htim3, TIM_DMA_UPDATE);
+  return ret;
+}
+
+/* ============================ Receiver ============================ */
 
 /* Returns the port index (0 to RX_PORTS-1) that uses this timer, or -1 */
 static int8_t PortFromTim(TIM_HandleTypeDef *htim)
@@ -147,13 +343,18 @@ static void DiscreteWidths(uint8_t port) {
   Mode 0: Detect console stop bit
   Mode 1: Detect controller stop bit
 
+  skip: number of captured symbols to ignore before the data starts
+        (the echo of our own command; 0 when only listening)
+
   Errors
   0: success
   1: invalid stop bit input
   2: no stop bit in rx_widths
   3: # of contiguous data bits not divisible by 8 (not including the stop bit)
+  4: no reply after the echo
+  5: echo stop bit not where expected
 */
-static uint8_t DecodeWidths(uint8_t port, uint8_t mode)
+static uint8_t DecodeWidths(uint8_t port, uint8_t mode, uint16_t skip)
 {
   // Set stop bit
   uint8_t stop_bit = mode + 1;
@@ -161,9 +362,23 @@ static uint8_t DecodeWidths(uint8_t port, uint8_t mode)
 
   DiscreteWidths(port);
 
-  // Get start index
-  uint16_t start_idx = 0;
-  for (int i = 0; i < RX_SYMBOLS; i++) {
+  // Check and skip the echo of the transmitted command
+  if (skip > 0) {
+    if (rx_count[port] <= skip) {
+      rx_len = 0;
+      rx_done[port] = 0;
+      return 4;
+    }
+    if (rx_bits[skip - 1] != ECHO_STOP_SYMBOL) {
+      rx_len = 0;
+      rx_done[port] = 0;
+      return 5;
+    }
+  }
+
+  // Get start index (first data symbol after the echo)
+  uint16_t start_idx = skip;
+  for (int i = skip; i < RX_SYMBOLS; i++) {
     if (rx_bits[i] < 2) {
       start_idx = i;
       break;
@@ -210,6 +425,74 @@ void HAL_TIM_IC_CaptureCallback(TIM_HandleTypeDef *htim)
   rx_done[port] = 1;
 }
 
+/* ========================== Transactions ========================== */
+
+/*
+  Sends cmd on the port's TIM3 channel and decodes the controller's reply
+  into rx_buf / rx_len. The port's receiver must already be armed.
+
+  Returns a DecodeWidths error code (0-5), or
+  6: transmitter busy / failed to start
+  7: nothing captured (no echo; TX and RX not on the same line?)
+*/
+static uint8_t JoybusTransaction(uint8_t port, uint8_t *cmd, uint8_t cmd_len)
+{
+  rx_len = 0;
+
+  // Drop any stray capture so the next one starts with our own echo
+  if (rx_done[port]) {
+    rx_done[port] = 0;
+    HAL_TIM_IC_Start_DMA(rx_htim[port], TIM_CHANNEL_2, (uint32_t *)rx_widths[port], RX_SYMBOLS);
+  }
+
+  if (TransmitPWM(rx_tx_ch[port], cmd, cmd_len, TX_STOP_TYPE) != HAL_OK) return 6;
+
+  // Wait for the frame to end (~4.1 ms after the last edge)
+  uint32_t t0 = HAL_GetTick();
+  while (!rx_done[port] && ((HAL_GetTick() - t0) < RX_TIMEOUT_MS)) {}
+
+  // Let the transmit DMA finish so the next TransmitPWM isn't rejected
+  while (tx_busy && ((HAL_GetTick() - t0) < TX_TIMEOUT_MS)) {}
+
+  // Nothing captured: receiver is still armed, nothing to decode
+  if (!rx_done[port]) return 7;
+
+  // Mode 1: reply ends with a controller stop bit; skip the echo of cmd
+  uint8_t ret = DecodeWidths(port, CONSOLE_STOP_BIT, ECHO_SYMBOLS(cmd_len));
+  rx_done[port] = 0;
+
+  // Re-arm for the next transaction
+  HAL_TIM_IC_Start_DMA(rx_htim[port], TIM_CHANNEL_2, (uint32_t *)rx_widths[port], RX_SYMBOLS);
+
+  return ret;
+}
+
+/* Prints "<code> <port> <label>: 0xAA, BB, ...\n" */
+static void PrintResult(uint8_t port, const char *label, uint8_t ret)
+{
+  uint8_t hex_out[2];
+
+  u8_to_hex(ret, hex_out);
+  HAL_UART_Transmit(&huart6, hex_out, 2, 0xFFFF);
+  UartPrint(" ");
+  UartPrint(rx_port_name[port]);
+  UartPrint(" ");
+  UartPrint(label);
+  UartPrint(": 0x");
+
+  for (uint32_t i = 0; i < rx_len; i++) {
+    u8_to_hex(rx_buf[i], hex_out);
+    HAL_UART_Transmit(&huart6, hex_out, 2, 0xFFFF);
+    UartPrint(", ");
+  }
+  UartPrint("\n");
+}
+
+static void UartPrint(const char *s)
+{
+  HAL_UART_Transmit(&huart6, (uint8_t *)s, strlen(s), 0xFFFF);
+}
+
 /* Writes the decimal representation of value into buf as a null-terminated
  * string. buf must hold at least 6 bytes. Returns the number of digits. */
 uint8_t u16_to_dec(uint16_t value, uint8_t buf[6])
@@ -250,6 +533,7 @@ int main(void)
 {
 
   /* USER CODE BEGIN 1 */
+
   /* USER CODE END 1 */
 
   /* MCU Configuration--------------------------------------------------------*/
@@ -258,12 +542,14 @@ int main(void)
   HAL_Init();
 
   /* USER CODE BEGIN Init */
+
   /* USER CODE END Init */
 
   /* Configure the system clock */
   SystemClock_Config();
 
   /* USER CODE BEGIN SysInit */
+
   /* USER CODE END SysInit */
 
   /* Initialize all configured peripherals */
@@ -277,19 +563,33 @@ int main(void)
   MX_TIM4_Init();
   /* USER CODE BEGIN 2 */
 
-  char message0[] = ": Joybus Input Received: 0x";
-  int message0_len = strlen(message0);
-  char message1[] = "\n";
-  int message1_len = strlen(message1);
-  char message2[] = ": CH1 START ERROR \n";
-  int message2_len = strlen(message2);
-  char message3[] = ": CH2 START ERROR \n";
-  int message3_len = strlen(message3);
-  char message4[] = ", ";
-  int message4_len = strlen(message4);
-  char message5[] = " ";
-  int message5_len = strlen(message5);
+  /* ---------------- Transmitter setup ---------------- */
+  JoybusPinsOpenDrain();
 
+  hdma_tim3_ch4_up.XferCpltCallback  = DmaXferCompleteCallback;
+  hdma_tim3_ch4_up.XferErrorCallback = DmaXferErrorCallback;
+
+  // CCR=0 in PWM2 => output always high (released). Forced here for every
+  // channel regardless of the Pulse values in the .ioc.
+  __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, 0);
+  __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, 0);
+  __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_3, 0);
+  __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_4, 0);
+  htim3.Instance->EGR = TIM_EGR_UG;   // load the preloaded CCRs now (UDE is off, no DMA)
+
+  // Start all four outputs so every port idles high instead of floating
+  if (HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1) != HAL_OK)
+    Error_Handler();
+  if (HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_2) != HAL_OK)
+    Error_Handler();
+  if (HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_3) != HAL_OK)
+    Error_Handler();
+  if (HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_4) != HAL_OK)
+    Error_Handler();
+
+  /* ---------------- Receiver setup ----------------
+     Done after the TX pins are configured, so any glitch from reconfiguring
+     them isn't captured. */
   for (uint8_t p = 0; p < RX_PORTS; p++) {
     TIM_HandleTypeDef *htim = rx_htim[p];
 
@@ -300,14 +600,22 @@ int main(void)
     __HAL_TIM_ENABLE_IT(htim, TIM_IT_UPDATE);
 
     if (HAL_TIM_IC_Start(htim, TIM_CHANNEL_1) != HAL_OK) {
-      HAL_UART_Transmit(&huart6, (uint8_t *)rx_port_name[p], strlen(rx_port_name[p]), 0xFFFF);
-      HAL_UART_Transmit(&huart6, (uint8_t *)message2, message2_len, 0xFFFF);
+      UartPrint(rx_port_name[p]);
+      UartPrint(": CH1 START ERROR \n");
     }
     if (HAL_TIM_IC_Start_DMA(htim, TIM_CHANNEL_2, (uint32_t *)rx_widths[p], RX_SYMBOLS) != HAL_OK) {
-      HAL_UART_Transmit(&huart6, (uint8_t *)rx_port_name[p], strlen(rx_port_name[p]), 0xFFFF);
-      HAL_UART_Transmit(&huart6, (uint8_t *)message3, message3_len, 0xFFFF);
+      UartPrint(rx_port_name[p]);
+      UartPrint(": CH2 START ERROR \n");
     }
   }
+
+  /* ---------------- Probe every port once ---------------- */
+  UartPrint("Joybus host started\n");
+  for (uint8_t p = 0; p < RX_PORTS; p++) {
+    uint8_t ret = JoybusTransaction(p, probe_command_tx, sizeof(probe_command_tx));
+    PrintResult(p, "Probe", ret);
+  }
+
 
   /* USER CODE END 2 */
 
@@ -315,31 +623,14 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-    uint8_t hex_out[2];
-
+    // Poll every port, one at a time (TIM3 sends on one channel per transfer)
     for (uint8_t p = 0; p < RX_PORTS; p++)
     {
-      if (!rx_done[p]) continue;
-
-      // Mode 0: console stop bit; use 1 for controller responses
-      uint8_t ret = DecodeWidths(p, 0);
-
-      // Output format: "<ret> Port N (Pxx): Joybus Input Received: 0xAA, BB, \n"
-      u8_to_hex(ret, hex_out);
-      HAL_UART_Transmit(&huart6, hex_out, 2, 0xFFFF);
-      HAL_UART_Transmit(&huart6, (uint8_t *)message5, message5_len, 0xFFFF);
-      HAL_UART_Transmit(&huart6, (uint8_t *)rx_port_name[p], strlen(rx_port_name[p]), 0xFFFF);
-      HAL_UART_Transmit(&huart6, (uint8_t *)message0, message0_len, 0xFFFF);
-
-      for (uint32_t i = 0; i < rx_len; i++) {
-        u8_to_hex(rx_buf[i], hex_out);
-        HAL_UART_Transmit(&huart6, hex_out, 2, 0xFFFF);
-        HAL_UART_Transmit(&huart6, (uint8_t *)message4, message4_len, 0xFFFF);
-      }
-      HAL_UART_Transmit(&huart6, (uint8_t *)message1, message1_len, 0xFFFF);
-
-      HAL_TIM_IC_Start_DMA(rx_htim[p], TIM_CHANNEL_2, (uint32_t *)rx_widths[p], RX_SYMBOLS);  /* re-arm */
+      uint8_t ret = JoybusTransaction(p, poll_command_tx, sizeof(poll_command_tx));
+      PrintResult(p, "Poll", ret);
     }
+
+    HAL_Delay(POLL_PERIOD_MS);
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
@@ -402,6 +693,7 @@ static void MX_TIM1_Init(void)
 {
 
   /* USER CODE BEGIN TIM1_Init 0 */
+
   /* USER CODE END TIM1_Init 0 */
 
   TIM_ClockConfigTypeDef sClockSourceConfig = {0};
@@ -410,6 +702,7 @@ static void MX_TIM1_Init(void)
   TIM_IC_InitTypeDef sConfigIC = {0};
 
   /* USER CODE BEGIN TIM1_Init 1 */
+
   /* USER CODE END TIM1_Init 1 */
   htim1.Instance = TIM1;
   htim1.Init.Prescaler = 0;
@@ -460,6 +753,7 @@ static void MX_TIM1_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN TIM1_Init 2 */
+
   /* USER CODE END TIM1_Init 2 */
 
 }
@@ -473,6 +767,7 @@ static void MX_TIM2_Init(void)
 {
 
   /* USER CODE BEGIN TIM2_Init 0 */
+
   /* USER CODE END TIM2_Init 0 */
 
   TIM_ClockConfigTypeDef sClockSourceConfig = {0};
@@ -481,6 +776,7 @@ static void MX_TIM2_Init(void)
   TIM_IC_InitTypeDef sConfigIC = {0};
 
   /* USER CODE BEGIN TIM2_Init 1 */
+
   /* USER CODE END TIM2_Init 1 */
   htim2.Instance = TIM2;
   htim2.Init.Prescaler = 0;
@@ -530,6 +826,7 @@ static void MX_TIM2_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN TIM2_Init 2 */
+
   /* USER CODE END TIM2_Init 2 */
 
 }
@@ -543,6 +840,7 @@ static void MX_TIM3_Init(void)
 {
 
   /* USER CODE BEGIN TIM3_Init 0 */
+
   /* USER CODE END TIM3_Init 0 */
 
   TIM_ClockConfigTypeDef sClockSourceConfig = {0};
@@ -550,6 +848,7 @@ static void MX_TIM3_Init(void)
   TIM_OC_InitTypeDef sConfigOC = {0};
 
   /* USER CODE BEGIN TIM3_Init 1 */
+
   /* USER CODE END TIM3_Init 1 */
   htim3.Instance = TIM3;
   htim3.Init.Prescaler = 0;
@@ -597,6 +896,7 @@ static void MX_TIM3_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN TIM3_Init 2 */
+
   /* USER CODE END TIM3_Init 2 */
   HAL_TIM_MspPostInit(&htim3);
 
@@ -619,6 +919,7 @@ static void MX_TIM4_Init(void)
   TIM_IC_InitTypeDef sConfigIC = {0};
 
   /* USER CODE BEGIN TIM4_Init 1 */
+
   /* USER CODE END TIM4_Init 1 */
   htim4.Instance = TIM4;
   htim4.Init.Prescaler = 0;
@@ -668,6 +969,7 @@ static void MX_TIM4_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN TIM4_Init 2 */
+
   /* USER CODE END TIM4_Init 2 */
 
 }
@@ -738,6 +1040,7 @@ static void MX_TIM5_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN TIM5_Init 2 */
+
   /* USER CODE END TIM5_Init 2 */
 
 }
@@ -751,9 +1054,11 @@ static void MX_USART6_UART_Init(void)
 {
 
   /* USER CODE BEGIN USART6_Init 0 */
+
   /* USER CODE END USART6_Init 0 */
 
   /* USER CODE BEGIN USART6_Init 1 */
+
   /* USER CODE END USART6_Init 1 */
   huart6.Instance = USART6;
   huart6.Init.BaudRate = 19200;
@@ -768,6 +1073,7 @@ static void MX_USART6_UART_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN USART6_Init 2 */
+
   /* USER CODE END USART6_Init 2 */
 
 }
@@ -809,6 +1115,7 @@ static void MX_DMA_Init(void)
 static void MX_GPIO_Init(void)
 {
   /* USER CODE BEGIN MX_GPIO_Init_1 */
+
   /* USER CODE END MX_GPIO_Init_1 */
 
   /* GPIO Ports Clock Enable */
@@ -817,10 +1124,26 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOC_CLK_ENABLE();
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
+
   /* USER CODE END MX_GPIO_Init_2 */
 }
 
 /* USER CODE BEGIN 4 */
+
+void DmaXferCompleteCallback(DMA_HandleTypeDef *hdma)
+{
+  //Code will reach here if the Transfer completes
+  __HAL_TIM_DISABLE_DMA(&htim3, TIM_DMA_UPDATE);  // stop update DMA requests
+  tx_busy = 0;                                     // CCRs still hold the last burst (0) -> lines stay high
+  __NOP();
+}
+
+void DmaXferErrorCallback(DMA_HandleTypeDef *hdma)
+{
+  // Don't leave tx_busy stuck if the DMA faults; the next TransmitPWM restarts cleanly
+  __HAL_TIM_DISABLE_DMA(&htim3, TIM_DMA_UPDATE);
+  tx_busy = 0;
+}
 
 /* A port's timer overflowed: its line has been idle for ~4.1 ms, so the frame is over */
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
