@@ -523,6 +523,85 @@ void u8_to_hex(uint8_t value, uint8_t buf[2])
     buf[1] = digits[value & 0x0F];   /* low nibble  */
 }
 
+
+
+/*
+0: n/a
+1: probe
+2: poll
+*/
+volatile uint8_t current_operation = 0;
+
+/*
+  0: unregistered;  board should continue probing
+  1: probed;        board should move on to polling
+  2: registered     successful poll response, continue polling
+*/
+volatile uint8_t controller_state[4]       = {0, 0, 0, 0}; 
+static uint8_t poll_byte_masks_1[2] = {0b00011111, 0b10000000};
+static uint8_t poll_byte_masks_2[2] = {0b00111111, 0b10000000};
+
+
+static uint8_t controller_uart_start[2] = {0xAA, 0x55};
+
+static void TransmitControllerState(uint8_t port) {
+  uint8_t sums[2] = {0, 0};
+  uint8_t uart_tx_buf[12];
+  uart_tx_buf[0] = controller_uart_start[0];
+  uart_tx_buf[1] = controller_uart_start[1];
+  for (int i = 0; i < 8; i++) {
+    sums[i%2] += rx_buf[i];
+    uart_tx_buf[2+i] = rx_buf[i];
+  }
+  uart_tx_buf[10] = sums[0];
+  uart_tx_buf[11] = sums[1];
+  HAL_UART_Transmit(&huart6, uart_tx_buf, sizeof(uart_tx_buf), 0xFFFF);
+}
+
+/*
+  Reads the transaction response and does the appropriate response
+
+  Returns
+  0: Probe operation (success)
+  1: Poll operation (success)
+  16: Invalid response
+*/
+uint8_t ObserveTransaction(uint8_t port, uint8_t ret) {
+
+  // On error, decrement controller state and return error
+  if (ret > 0) {
+    if (controller_state[port] > 0) 
+      controller_state[port] -= 1;
+    return 16;
+  }
+
+  // Poll Operation
+  if(rx_len == 8) {
+    // Check first two bytes of poll response
+    if(
+      (poll_byte_masks_1[0] | rx_buf[0]) == poll_byte_masks_1[0] && (poll_byte_masks_1[1] & rx_buf[1]) == poll_byte_masks_1[1] && // regular polling
+      (poll_byte_masks_2[0] | rx_buf[0]) == poll_byte_masks_2[0] && (poll_byte_masks_2[1] & rx_buf[1]) == poll_byte_masks_2[1]    // polling but for my weird controller
+    ) {
+      controller_state[port] = 2;
+      // TransmitControllerState(port);
+      return 0;
+    }
+    
+    return 16;
+  }
+
+  // Probe Operation
+  if (rx_len == 3 || current_operation == 1) {
+    controller_state[port] = 1;
+    return 1;
+  }
+
+  // No matched operation, 
+  return 16;
+}
+
+
+
 /* USER CODE END 0 */
 
 /**
@@ -611,10 +690,10 @@ int main(void)
 
   /* ---------------- Probe every port once ---------------- */
   UartPrint("Joybus host started\n");
-  for (uint8_t p = 0; p < RX_PORTS; p++) {
-    uint8_t ret = JoybusTransaction(p, probe_command_tx, sizeof(probe_command_tx));
-    PrintResult(p, "Probe", ret);
-  }
+  // for (uint8_t p = 0; p < RX_PORTS; p++) {
+  //   uint8_t ret = JoybusTransaction(p, probe_command_tx, sizeof(probe_command_tx));
+  //   PrintResult(p, "Probe", ret);
+  // }
 
 
   /* USER CODE END 2 */
@@ -626,8 +705,23 @@ int main(void)
     // Poll every port, one at a time (TIM3 sends on one channel per transfer)
     for (uint8_t p = 0; p < RX_PORTS; p++)
     {
-      uint8_t ret = JoybusTransaction(p, poll_command_tx, sizeof(poll_command_tx));
-      PrintResult(p, "Poll", ret);
+      uint8_t ret;
+      if (controller_state[p] > 0) {
+        current_operation = 2;
+        ret = JoybusTransaction(p, poll_command_tx, sizeof(poll_command_tx));
+        PrintResult(p, "Poll", ret);
+      } else {
+        current_operation = 1;
+        ret = JoybusTransaction(p, probe_command_tx, sizeof(probe_command_tx));
+        PrintResult(p, "Probe", ret);
+      }
+
+      // Do necessary ops after transaction
+      ret = ObserveTransaction(p, ret);
+      if (ret > 16) {
+        UartPrint("Transaction Output Invalid\n");
+      }
+      current_operation = 0;      
     }
 
     HAL_Delay(POLL_PERIOD_MS);

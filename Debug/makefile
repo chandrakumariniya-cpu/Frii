@@ -34,34 +34,34 @@ $(wildcard ../makefile.init) \
 $(wildcard ../makefile.targets) \
 
 
-BUILD_ARTIFACT_NAME := Controller_Test
+BUILD_ARTIFACT_NAME := Peripheral_Test
 BUILD_ARTIFACT_EXTENSION := elf
 BUILD_ARTIFACT_PREFIX :=
 BUILD_ARTIFACT := $(BUILD_ARTIFACT_PREFIX)$(BUILD_ARTIFACT_NAME)$(if $(BUILD_ARTIFACT_EXTENSION),.$(BUILD_ARTIFACT_EXTENSION),)
 
 # Add inputs and outputs from these tool invocations to the build variables 
 EXECUTABLES += \
-Controller_Test.elf \
+Peripheral_Test.elf \
 
 MAP_FILES += \
-Controller_Test.map \
+Peripheral_Test.map \
 
 SIZE_OUTPUT += \
 default.size.stdout \
 
 OBJDUMP_LIST += \
-Controller_Test.list \
+Peripheral_Test.list \
 
 
 # All Target
 all: main-build
 
 # Main-build Target
-main-build: Controller_Test.elf secondary-outputs
+main-build: Peripheral_Test.elf secondary-outputs
 
 # Tool invocations
-Controller_Test.elf Controller_Test.map: $(OBJS) $(USER_OBJS) /home/esther/Documents/School/FA26/ECE395/Controller_Test/STM32F401RBTX_FLASH.ld makefile objects.list $(OPTIONAL_TOOL_DEPS)
-	arm-none-eabi-gcc -o "Controller_Test.elf" @"objects.list" $(USER_OBJS) $(LIBS) -mcpu=cortex-m4 -T"/home/esther/Documents/School/FA26/ECE395/Controller_Test/STM32F401RBTX_FLASH.ld" --specs=nosys.specs -Wl,-Map="Controller_Test.map" -Wl,--gc-sections -static --specs=nano.specs -mfpu=fpv4-sp-d16 -mfloat-abi=hard -mthumb -Wl,--start-group -lc -lm -Wl,--end-group
+Peripheral_Test.elf Peripheral_Test.map: $(OBJS) $(USER_OBJS) /home/esther/Documents/School/FA26/ECE395/Peripheral_Test/STM32F401RBTX_FLASH.ld makefile objects.list $(OPTIONAL_TOOL_DEPS)
+	arm-none-eabi-gcc -o "Peripheral_Test.elf" @"objects.list" $(USER_OBJS) $(LIBS) -mcpu=cortex-m4 -T"/home/esther/Documents/School/FA26/ECE395/Peripheral_Test/STM32F401RBTX_FLASH.ld" --specs=nosys.specs -Wl,-Map="Peripheral_Test.map" -Wl,--gc-sections -static --specs=nano.specs -mfpu=fpv4-sp-d16 -mfloat-abi=hard -mthumb -Wl,--start-group -lc -lm -Wl,--end-group
 	@echo 'Finished building target: $@'
 	@echo ' '
 
@@ -70,14 +70,14 @@ default.size.stdout: $(EXECUTABLES) makefile objects.list $(OPTIONAL_TOOL_DEPS)
 	@echo 'Finished building: $@'
 	@echo ' '
 
-Controller_Test.list: $(EXECUTABLES) makefile objects.list $(OPTIONAL_TOOL_DEPS)
-	arm-none-eabi-objdump -h -S $(EXECUTABLES) > "Controller_Test.list"
+Peripheral_Test.list: $(EXECUTABLES) makefile objects.list $(OPTIONAL_TOOL_DEPS)
+	arm-none-eabi-objdump -h -S $(EXECUTABLES) > "Peripheral_Test.list"
 	@echo 'Finished building: $@'
 	@echo ' '
 
 # Other Targets
 clean:
-	-$(RM) Controller_Test.elf Controller_Test.list Controller_Test.map default.size.stdout
+	-$(RM) Peripheral_Test.elf Peripheral_Test.list Peripheral_Test.map default.size.stdout
 	-@echo ' '
 
 secondary-outputs: $(SIZE_OUTPUT) $(OBJDUMP_LIST)
