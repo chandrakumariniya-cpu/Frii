@@ -1,10 +1,33 @@
 /* USER CODE BEGIN Header */
+/**
+  ******************************************************************************
+  * @file           : main.c
+  * @brief          : Main program body
+  *                   Joybus receiver on TIM1 (PA8), ported from the STM32L031
+  *                   Joybus_Receive project. Low-time widths of each bit are
+  *                   captured by TIM1 CH2 (indirect TI1, rising edge) via DMA,
+  *                   with the counter reset on every falling edge (slave reset
+  *                   mode, TI1FP1). A TIM1 overflow (~4.1 ms of idle line)
+  *                   marks the end of a frame.
+  ******************************************************************************
+  * @attention
+  *
+  * Copyright (c) 2026 STMicroelectronics.
+  * All rights reserved.
+  *
+  * This software is licensed under terms that can be found in the LICENSE file
+  * in the root directory of this software component.
+  * If no LICENSE file comes with this software, it is provided AS-IS.
+  *
+  ******************************************************************************
+  */
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include <string.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -13,6 +36,8 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+#define RX_SYMBOLS 1024
+#define RX_BYTES   (RX_SYMBOLS / 8)
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -34,6 +59,12 @@ DMA_HandleTypeDef hdma_tim5_ch2;
 UART_HandleTypeDef huart6;
 
 /* USER CODE BEGIN PV */
+static uint16_t rx_widths[RX_SYMBOLS];   /* raw low-time widths from TIM1 CH2 (DMA) */
+static uint8_t  rx_bits[RX_SYMBOLS];     /* widths classified into symbols */
+static uint8_t  rx_buf[RX_BYTES];        /* decoded bytes */
+static uint32_t rx_len;                  /* number of decoded bytes */
+volatile uint8_t  rx_done;               /* set by ISR when a frame is ready */
+volatile uint16_t rx_count;              /* number of widths captured in the frame */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -47,10 +78,139 @@ static void MX_TIM1_Init(void);
 static void MX_TIM5_Init(void);
 static void MX_TIM4_Init(void);
 /* USER CODE BEGIN PFP */
+static void DiscreteWidths(void);
+static uint8_t DecodeWidths(uint8_t mode);
+uint8_t u16_to_dec(uint16_t value, uint8_t buf[6]);
+void u8_to_hex(uint8_t value, uint8_t buf[2]);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+
+/*
+  Width thresholds assume a 16 MHz timer clock (64 ticks per 4 us Joybus bit).
+
+  b = 0: 0 bit                  (~3 us low, ~48 ticks)
+  b = 1: 1 bit; Console stop    (~1 us low, ~16 ticks)
+  b = 2: Controller stop        (~2 us low, ~32 ticks)
+  b = 3: HIGH                   (no low pulse / nothing captured)
+  b = 4: LOW                    (low for longer than a bit)
+*/
+static void DiscreteWidths(void) {
+  uint16_t count = rx_count;
+
+  for (int i = 0; i < RX_SYMBOLS; i++) {
+    /* Entries past the end of this frame hold stale data from earlier
+       frames; treat them as idle line (HIGH) */
+    if (i >= count) {
+      rx_bits[i] = 3;
+      continue;
+    }
+
+    uint16_t w = rx_widths[i];
+    if      (w < 12)  rx_bits[i] = 3;
+    else if (w < 24)  rx_bits[i] = 1;
+    else if (w < 40)  rx_bits[i] = 2;
+    else if (w < 56)  rx_bits[i] = 0;
+    else              rx_bits[i] = 4;
+  }
+}
+
+/*
+  Mode 0: Detect console stop bit
+  Mode 1: Detect controller stop bit
+
+  Errors
+  0: success
+  1: invalid stop bit input
+  2: no stop bit in rx_widths
+  3: # of contiguous data bits not divisible by 8 (not including the stop bit)
+*/
+static uint8_t DecodeWidths(uint8_t mode)
+{
+  // Set stop bit
+  uint8_t stop_bit = mode + 1;
+  if (stop_bit > 2 || stop_bit < 1) return 1;
+
+  DiscreteWidths();
+
+  // Get start index
+  uint16_t start_idx = 0;
+  for (int i = 0; i < RX_SYMBOLS; i++) {
+    if (rx_bits[i] < 2) {
+      start_idx = i;
+      break;
+    }
+  }
+  rx_len = (rx_count - start_idx - 1) / 8;
+
+  // Loop by byte
+  for (uint16_t j = 0; j < RX_BYTES; j++) {
+    uint16_t k = start_idx + (j * 8);
+    if (k >= RX_SYMBOLS) break;
+    uint8_t val = 0;
+
+    // Loop by bit
+    for (uint16_t i = k; (i < (k + 8)) && (i < RX_SYMBOLS); i++) {
+      uint8_t bit = rx_bits[i];
+      if (bit < 2) val = (uint8_t)((val << 1) | bit);
+
+      // Return if stop bit followed by HIGH; also deassert rx_done
+      else if (i > 0 && bit == 3 && rx_bits[i-1] == stop_bit) {
+        rx_done = 0;
+        if ((i - k) != 1) return 3;   // stop bit must be the first symbol of a byte slot
+        return 0;
+      }
+    }
+
+    // Write byte
+    rx_buf[j] = val;
+  }
+
+  // No stop bit detected, deassert rx_done and return error
+  rx_done = 0;
+  return 2;
+}
+
+void HAL_TIM_IC_CaptureCallback(TIM_HandleTypeDef *htim)
+{
+  // Called once when the DMA buffer is full
+  if (htim->Instance != TIM1 || htim->Channel != HAL_TIM_ACTIVE_CHANNEL_2) return;
+
+  rx_count = RX_SYMBOLS;
+  rx_done = 1;
+}
+
+/* Writes the decimal representation of value into buf as a null-terminated
+ * string. buf must hold at least 6 bytes. Returns the number of digits. */
+uint8_t u16_to_dec(uint16_t value, uint8_t buf[6])
+{
+    uint8_t tmp[5];
+    uint8_t n = 0;
+
+    /* Extract digits in reverse order (least significant first) */
+    do {
+        tmp[n++] = (uint8_t)('0' + (value % 10));
+        value /= 10;
+    } while (value != 0);
+
+    /* Copy them back in the correct order */
+    for (uint8_t i = 0; i < n; i++) {
+        buf[i] = tmp[n - 1 - i];
+    }
+    buf[n] = '\0';
+
+    return n;
+}
+
+void u8_to_hex(uint8_t value, uint8_t buf[2])
+{
+    static const uint8_t digits[] = "0123456789ABCDEF";
+
+    buf[0] = digits[value >> 4];     /* high nibble */
+    buf[1] = digits[value & 0x0F];   /* low nibble  */
+}
+
 /* USER CODE END 0 */
 
 /**
@@ -87,13 +247,59 @@ int main(void)
   MX_TIM5_Init();
   MX_TIM4_Init();
   /* USER CODE BEGIN 2 */
+
+  /* Only counter overflow (not the slave-mode reset on every falling edge)
+     should raise the update interrupt, so it acts as an end-of-frame timeout */
+  __HAL_TIM_URS_ENABLE(&htim1);
+  __HAL_TIM_CLEAR_FLAG(&htim1, TIM_FLAG_UPDATE);
+  __HAL_TIM_ENABLE_IT(&htim1, TIM_IT_UPDATE);
+
+  char message0[] = "Joybus Input Received: 0x";
+  int message0_len = strlen(message0);
+  char message1[] = "\n";
+  int message1_len = strlen(message1);
+  char message2[] = "CH1 START ERROR \n";
+  int message2_len = strlen(message2);
+  char message3[] = "CH2 START ERROR \n";
+  int message3_len = strlen(message3);
+  char message4[] = ", ";
+  int message4_len = strlen(message4);
+
+  if (HAL_TIM_IC_Start(&htim1, TIM_CHANNEL_1) != HAL_OK) HAL_UART_Transmit(&huart6, (uint8_t *)message2, message2_len, 0xFFFF);
+  if (HAL_TIM_IC_Start_DMA(&htim1, TIM_CHANNEL_2, (uint32_t *)rx_widths, RX_SYMBOLS) != HAL_OK) HAL_UART_Transmit(&huart6, (uint8_t *)message3, message3_len, 0xFFFF);
+
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
+  while (1)
+  {
+
+    // HAL_UART_Transmit(&huart6, (uint8_t *)message4, message4_len, 0xFFFF);
+    uint8_t hex_out[2];
+
+    if (rx_done)
+    {
+      // Mode 0: console stop bit; use 1 for controller responses
+      uint8_t ret = DecodeWidths(0);
+      u8_to_hex(ret, hex_out);
+      HAL_UART_Transmit(&huart6, hex_out, 2, 0xFFFF);
+
+      HAL_UART_Transmit(&huart6, (uint8_t *)message0, message0_len, 0xFFFF);
+
+      for (uint32_t i = 0; i < rx_len; i++) {
+        u8_to_hex(rx_buf[i], hex_out);
+        HAL_UART_Transmit(&huart6, hex_out, 2, 0xFFFF);
+        HAL_UART_Transmit(&huart6, (uint8_t *)message4, message4_len, 0xFFFF);
+      }
+      HAL_UART_Transmit(&huart6, (uint8_t *)message1, message1_len, 0xFFFF);
+
+      HAL_TIM_IC_Start_DMA(&htim1, TIM_CHANNEL_2, (uint32_t *)rx_widths, RX_SYMBOLS);  /* re-arm */
+    }
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+  }
   /* USER CODE END 3 */
 }
 
@@ -571,6 +777,19 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+
+/* TIM1 overflowed: the line has been idle for ~4.1 ms, so the frame is over */
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+{
+  if (htim->Instance != TIM1 || rx_done) return;
+  uint32_t n = RX_SYMBOLS - __HAL_DMA_GET_COUNTER(htim->hdma[TIM_DMA_ID_CC2]);
+  if (n > 0) {
+    HAL_TIM_IC_Stop_DMA(htim, TIM_CHANNEL_2);
+    rx_count = (uint16_t)n;
+    rx_done  = 1;
+  }
+}
+
 /* USER CODE END 4 */
 
 /**
@@ -580,6 +799,11 @@ static void MX_GPIO_Init(void)
 void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
+  /* User can add his own implementation to report the HAL error return state */
+  __disable_irq();
+  while (1)
+  {
+  }
   /* USER CODE END Error_Handler_Debug */
 }
 #ifdef USE_FULL_ASSERT
@@ -593,6 +817,8 @@ void Error_Handler(void)
 void assert_failed(uint8_t *file, uint32_t line)
 {
   /* USER CODE BEGIN 6 */
+  /* User can add his own implementation to report the file name and line number,
+     ex: printf("Wrong parameters value: file %s on line %d\r\n", file, line) */
   /* USER CODE END 6 */
 }
 #endif /* USE_FULL_ASSERT */
