@@ -545,6 +545,38 @@ static uint8_t controller_registered_mask = 0b10000000;
 
 static uint8_t controller_uart_start[2] = {0xAA, 0x55};
 
+
+struct controller_state {
+  // 1-bit value that determines if the controller is registered or no
+  uint8_t registered;
+
+  // 1-bit controller input values
+  uint8_t start;
+  uint8_t y;
+  uint8_t x;
+  uint8_t a;
+  uint8_t b;
+  uint8_t l;
+  uint8_t r;
+  uint8_t dpad_up;
+  uint8_t dpad_down;
+  uint8_t dpad_left;
+  uint8_t dpad_right;
+
+  // 8-bit values
+  uint8_t joystick_x;
+  uint8_t joystick_y;
+  uint8_t cstick_x;
+  uint8_t cstick_y
+  uint8_t
+};
+
+
+/*
+  TODO: read from this struct 
+*/
+struct controller_state controller_states[4] = 0;
+
 static void TransmitControllerState(uint8_t port) {
   uint8_t sums[2] = {0, 0};
   uint8_t uart_tx_buf[13];
@@ -605,12 +637,11 @@ uint8_t ObserveTransaction(uint8_t port, uint8_t ret) {
     TransmitControllerState(port);
   }
 
-
   return 16;
-  // if (ret > 0) {
-    
-  // }
 }
+
+
+
 
 
 
